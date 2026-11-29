@@ -165,36 +165,40 @@ class SudokuGeneratorTest {
     // --- Wake-up calibrated removal counts ---
 
     @Test
-    fun `EASY removes 6 cells on 4x4`() {
+    fun `EASY removes 6 to 7 cells on 4x4`() {
         for (seed in 1L..100L) {
             val puzzle = SudokuGenerator.generate(seed, SudokuMode.EASY)
             assertEquals(4, puzzle.grid.size)
             assertEquals(2, puzzle.grid.boxRows)
             assertEquals(2, puzzle.grid.boxCols)
-            assertEquals("Seed $seed EASY empty count", 6, puzzle.grid.emptyCells().size)
+            val empties = puzzle.grid.emptyCells().size
+            assertTrue("Seed $seed EASY should remove 6-7 cells, got $empties", empties in 6..7)
         }
     }
 
     @Test
-    fun `MEDIUM removes 6 cells on 9x9`() {
+    fun `MEDIUM removes 10 to 12 cells on 6x6 with 2x3 boxes`() {
         for (seed in 1L..100L) {
             val puzzle = SudokuGenerator.generate(seed, SudokuMode.MEDIUM)
-            assertEquals(9, puzzle.grid.size)
-            assertEquals(3, puzzle.grid.boxRows)
+            assertEquals(6, puzzle.grid.size)
+            assertEquals(2, puzzle.grid.boxRows)
             assertEquals(3, puzzle.grid.boxCols)
-            assertEquals("Seed $seed MEDIUM empty count", 6, puzzle.grid.emptyCells().size)
+            val empties = puzzle.grid.emptyCells().size
+            assertTrue("Seed $seed MEDIUM should remove 10-12 cells, got $empties", empties in 10..12)
         }
     }
 
     @Test
-    fun `HARD removes 10 to 12 cells on 9x9`() {
+    fun `HARD removes 14 to 18 cells on 9x9`() {
         for (seed in 1L..100L) {
             val puzzle = SudokuGenerator.generate(seed, SudokuMode.HARD)
             assertEquals(9, puzzle.grid.size)
+            assertEquals(3, puzzle.grid.boxRows)
+            assertEquals(3, puzzle.grid.boxCols)
             val empties = puzzle.grid.emptyCells().size
             assertTrue(
-                "Seed $seed: HARD should remove 10-12 cells, got $empties",
-                empties in 10..12
+                "Seed $seed: HARD should remove 14-18 cells, got $empties",
+                empties in 14..18
             )
         }
     }
@@ -299,18 +303,87 @@ class SudokuGeneratorTest {
         for (seed in edgeSeeds) {
             val std = SudokuGenerator.generate(seed, SudokuMode.EASY)
             assertEquals(std, SudokuGenerator.generate(seed, SudokuMode.EASY))
-            assertEquals(6, std.grid.emptyCells().size)
+            assertTrue("Seed $seed EASY empties=${std.grid.emptyCells().size}", std.grid.emptyCells().size in 6..7)
             assertEquals(1, SudokuSolver.countSolutions(std.grid, 2))
 
             val med = SudokuGenerator.generate(seed, SudokuMode.MEDIUM)
             assertEquals(med, SudokuGenerator.generate(seed, SudokuMode.MEDIUM))
-            assertEquals(6, med.grid.emptyCells().size)
+            assertEquals(6, med.grid.size)
+            assertEquals(2, med.grid.boxRows)
+            assertEquals(3, med.grid.boxCols)
+            assertTrue("Seed $seed MEDIUM empties=${med.grid.emptyCells().size}", med.grid.emptyCells().size in 10..12)
             assertEquals(1, SudokuSolver.countSolutions(med.grid, 2))
 
             val hard = SudokuGenerator.generate(seed, SudokuMode.HARD)
             assertEquals(hard, SudokuGenerator.generate(seed, SudokuMode.HARD))
-            assertTrue("Seed $seed HARD empties=${hard.grid.emptyCells().size}", hard.grid.emptyCells().size in 10..12)
+            assertTrue("Seed $seed HARD empties=${hard.grid.emptyCells().size}", hard.grid.emptyCells().size in 14..18)
             assertEquals(1, SudokuSolver.countSolutions(hard.grid, 2))
+        }
+    }
+
+    @Test
+    fun `all 5 removal patterns produce unique logically deducible puzzles across all sizes`() {
+        for (pattern in RemovalPattern.values()) {
+            for (mode in SudokuMode.values()) {
+                val puzzle = SudokuGenerator.generate(seed = 100L + pattern.ordinal, mode = mode, pattern = pattern)
+                assertEquals(pattern, puzzle.pattern)
+                assertEquals(1, SudokuSolver.countSolutions(puzzle.grid, 2))
+                assertTrue(
+                    "$mode $pattern must pass canSolveByNakedAndHiddenSingles",
+                    SudokuSolver.canSolveByNakedAndHiddenSingles(puzzle.grid)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `SudokuHistoryPrefs avoids repeating last 3 patterns and last 20 seeds`() {
+        val store = mutableMapOf<String, Any?>()
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val theUnsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafeObj = theUnsafeField.get(null)
+        val mockContext = unsafeClass.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafeObj, android.content.ContextWrapper::class.java) as android.content.Context
+
+        SudokuHistoryPrefs.prefsOpener = { _, _ ->
+            object : android.content.SharedPreferences {
+                override fun getAll(): MutableMap<String, *> = store
+                override fun getString(k: String?, d: String?): String? = store[k] as? String ?: d
+                override fun getStringSet(k: String?, d: MutableSet<String>?): MutableSet<String>? = d
+                override fun getInt(k: String?, d: Int): Int = d
+                override fun getLong(k: String?, d: Long): Long = d
+                override fun getFloat(k: String?, d: Float): Float = d
+                override fun getBoolean(k: String?, d: Boolean): Boolean = d
+                override fun contains(k: String?): Boolean = store.containsKey(k)
+                override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+                    private val temp = mutableMapOf<String, Any?>()
+                    override fun putString(k: String?, v: String?) = apply { if (k != null) temp[k] = v }
+                    override fun putStringSet(k: String?, v: MutableSet<String>?) = apply {}
+                    override fun putInt(k: String?, v: Int) = apply {}
+                    override fun putLong(k: String?, v: Long) = apply {}
+                    override fun putFloat(k: String?, v: Float) = apply {}
+                    override fun putBoolean(k: String?, v: Boolean) = apply {}
+                    override fun remove(k: String?) = apply {}
+                    override fun clear() = apply { store.clear() }
+                    override fun commit(): Boolean { apply(); return true }
+                    override fun apply() { store.putAll(temp) }
+                }
+                override fun registerOnSharedPreferenceChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+                override fun unregisterOnSharedPreferenceChangeListener(l: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+            }
+        }
+        try {
+            val firstFourPatterns = mutableListOf<RemovalPattern>()
+            repeat(4) {
+                // Feed the SAME candidate seed repeatedly — history must salt it so no duplicate occurs
+                val (s, pat) = SudokuHistoryPrefs.pickNextSeedAndPattern(mockContext, candidateSeed = 777L)
+                if (it > 0) assertNotEquals("Same seed should be avoided", 777L, s)
+                firstFourPatterns.add(pat)
+            }
+            // All 4 consecutive picks must be distinct since MAX_PATTERN_HISTORY == 3 and 5 patterns exist
+            assertEquals("Last 3 patterns must never repeat consecutively", 4, firstFourPatterns.toSet().size)
+        } finally {
+            SudokuHistoryPrefs.prefsOpener = null
         }
     }
 }

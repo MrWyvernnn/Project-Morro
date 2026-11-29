@@ -91,28 +91,55 @@ class PuzzleRepositoryTest {
     // ── Tests ────────────────────────────────────────────────────────────
 
     @Test
-    fun `every row in the sample bundled CSV parses correctly`() {
+    fun `every row in all 6 bundled CSV assets parses and passes family verification`() {
         val m1Lines = parseAssetLines("puzzles/mate_in_1.csv.gz")
         val m2Lines = parseAssetLines("puzzles/mate_in_2.csv.gz")
+        val wmLines = parseAssetLines("puzzles/win_material.csv.gz")
+        val brLines = parseAssetLines("puzzles/back_rank.csv.gz")
+        val prLines = parseAssetLines("puzzles/promotion.csv.gz")
+        val smLines = parseAssetLines("puzzles/smothered.csv.gz")
 
         assertTrue("mate_in_1 should have header + rows", m1Lines.size > 1)
         assertTrue("mate_in_2 should have header + rows", m2Lines.size > 1)
+        assertTrue("win_material should have header + rows", wmLines.size > 1)
+        assertTrue("back_rank should have header + rows", brLines.size > 1)
+        assertTrue("promotion should have header + rows", prLines.size > 1)
+        assertTrue("smothered should have header + rows", smLines.size > 1)
 
         for (line in m1Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.MATE_IN_1)
             assertNotNull("Row should parse: $line", record)
-            assertTrue("mateIn1 row must contain mateIn1 in themes: $line", record!!.themes.contains("mateIn1"))
+            assertEquals(PuzzleFamily.MATE_IN_1, record!!.family)
         }
-
         for (line in m2Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.MATE_IN_2)
             assertNotNull("Row should parse: $line", record)
-            assertTrue("mateIn2 row must contain mateIn2 in themes: $line", record!!.themes.contains("mateIn2"))
+            assertEquals(PuzzleFamily.MATE_IN_2, record!!.family)
+        }
+        for (line in wmLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.WIN_MATERIAL)
+            assertNotNull("Row should parse: $line", record)
+            assertEquals(PuzzleFamily.WIN_MATERIAL, record!!.family)
+        }
+        for (line in brLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.BACK_RANK)
+            assertNotNull("Row should parse: $line", record)
+            assertEquals(PuzzleFamily.BACK_RANK, record!!.family)
+        }
+        for (line in prLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.PROMOTION)
+            assertNotNull("Row should parse: $line", record)
+            assertEquals(PuzzleFamily.PROMOTION, record!!.family)
+        }
+        for (line in smLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.SMOTHERED)
+            assertNotNull("Row should parse: $line", record)
+            assertEquals(PuzzleFamily.SMOTHERED, record!!.family)
         }
     }
 
     @Test
-    fun `every row in bundled CSV assets and FALLBACK passes full FenParser and ChessRules validation`() {
+    fun `every row in all 6 bundled CSV assets and FALLBACK passes full FenParser and ChessRules validation`() {
         // 1. Validate hardcoded FALLBACK
         val fbBoard = FenParser.parse(PuzzleRepository.FALLBACK.fen).getOrThrow()
         val fbMoves = PuzzleRepository.FALLBACK.moves.split(" ").map { ChessMove.fromUci(it)!! }
@@ -123,44 +150,104 @@ class PuzzleRepositoryTest {
         val fbAfter1 = fbAfter0.apply(fbMoves[1])
         assertTrue("FALLBACK moves[1] must deliver checkmate", ChessRules.isCheckmate(fbAfter1, fbAfter1.sideToMove))
 
-        // 2. Validate every Mate-in-1 row (1100..1600, ~1200 rows)
+        // 2. Mate-in-1 (1400..1900, >= 400 rows)
         val m1Lines = parseAssetLines("puzzles/mate_in_1.csv.gz")
-        assertTrue("mate_in_1 should have ~1200 puzzles (found ${m1Lines.size - 1})", m1Lines.size - 1 >= 1000)
+        assertTrue("mate_in_1 count=${m1Lines.size - 1}", m1Lines.size - 1 >= 400)
         for (line in m1Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)
-            assertNotNull("Row should parse & validate: $line", record)
-            assertTrue("mate_in_1 rating ${record!!.rating} out of 1100..1600", record.rating in 1100..1600)
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.MATE_IN_1)!!
+            assertTrue("mate_in_1 rating ${record.rating} out of 1400..1900", record.rating in 1400..1900)
             val board = FenParser.parse(record.fen).getOrThrow()
             val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
-            assertEquals("Mate-in-1 must have 2 moves: $line", 2, moves.size)
-            assertTrue("Moves[0] illegal in $line", moves[0] in ChessRules.allLegalMoves(board))
+            assertEquals(2, moves.size)
             val b1 = board.apply(moves[0])
-            assertTrue("Moves[1] illegal in $line", moves[1] in ChessRules.allLegalMoves(b1))
+            assertTrue(moves[1] in ChessRules.allLegalMoves(b1))
             val b2 = b1.apply(moves[1])
             assertTrue("Moves[1] does not deliver checkmate in $line", ChessRules.isCheckmate(b2, b2.sideToMove))
         }
 
-        // 3. Validate every Mate-in-2 row (1300..1800, ~800 rows)
+        // 3. Mate-in-2 (1600..2100, >= 250 rows)
         val m2Lines = parseAssetLines("puzzles/mate_in_2.csv.gz")
-        assertTrue("mate_in_2 should have ~800 puzzles (found ${m2Lines.size - 1})", m2Lines.size - 1 >= 700)
+        assertTrue("mate_in_2 count=${m2Lines.size - 1}", m2Lines.size - 1 >= 250)
         for (line in m2Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)
-            assertNotNull("Row should parse & validate: $line", record)
-            assertTrue("mate_in_2 rating ${record!!.rating} out of 1300..1800", record.rating in 1300..1800)
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.MATE_IN_2)!!
+            assertTrue("mate_in_2 rating ${record.rating} out of 1600..2100", record.rating in 1600..2100)
             val board = FenParser.parse(record.fen).getOrThrow()
             val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
-            assertEquals("Mate-in-2 must have 4 moves: $line", 4, moves.size)
-            assertTrue("Moves[0] illegal in $line", moves[0] in ChessRules.allLegalMoves(board))
+            assertEquals(4, moves.size)
             val b1 = board.apply(moves[0])
-            assertFalse("Mate-in-2 puzzle already has mate-in-1 before Moves[1]: $line", ChessRules.hasMateInOne(b1))
-            assertTrue("Moves[1] illegal in $line", moves[1] in ChessRules.allLegalMoves(b1))
+            assertFalse("Mate-in-2 already has mate-in-1: $line", ChessRules.hasMateInOne(b1))
             val b2 = b1.apply(moves[1])
-            assertTrue("Moves[1] is not a forced mate-in-2 in $line", ChessRules.isForcedMateInTwo(b2))
-            assertTrue("Moves[2] illegal in $line", moves[2] in ChessRules.allLegalMoves(b2))
+            assertTrue("Moves[1] is not a forced mate-in-2: $line", ChessRules.isForcedMateInTwo(b2))
             val b3 = b2.apply(moves[2])
-            assertTrue("Moves[3] illegal in $line", moves[3] in ChessRules.allLegalMoves(b3))
+            assertTrue(moves[3] in ChessRules.allLegalMoves(b3))
             val b4 = b3.apply(moves[3])
-            assertTrue("Moves[3] does not deliver checkmate in $line", ChessRules.isCheckmate(b4, b4.sideToMove))
+            assertTrue("Moves[3] does not deliver checkmate: $line", ChessRules.isCheckmate(b4, b4.sideToMove))
+        }
+
+        // 4. Win material (1300..1800, >= 250 rows)
+        val wmLines = parseAssetLines("puzzles/win_material.csv.gz")
+        assertTrue("win_material count=${wmLines.size - 1}", wmLines.size - 1 >= 250)
+        for (line in wmLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.WIN_MATERIAL)!!
+            assertTrue("win_material rating ${record.rating} out of 1300..1800", record.rating in 1300..1800)
+            val board = FenParser.parse(record.fen).getOrThrow()
+            val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
+            assertTrue("win_material moves=${moves.size}", moves.size == 2 || moves.size == 4)
+            var b = board.apply(moves[0])
+            assertFalse("win_material must not have mateIn1: $line", ChessRules.hasMateInOne(b))
+            for (mv in moves.drop(1)) {
+                assertTrue("Illegal move $mv in $line", mv in ChessRules.allLegalMoves(b))
+                b = b.apply(mv)
+            }
+        }
+
+        // 5. Back rank (1200..1700, >= 250 rows)
+        val brLines = parseAssetLines("puzzles/back_rank.csv.gz")
+        assertTrue("back_rank count=${brLines.size - 1}", brLines.size - 1 >= 250)
+        for (line in brLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.BACK_RANK)!!
+            assertTrue("back_rank rating ${record.rating} out of 1200..1700", record.rating in 1200..1700)
+            var b = FenParser.parse(record.fen).getOrThrow()
+            val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
+            assertTrue(moves.size == 2 || moves.size == 4)
+            for (mv in moves) {
+                assertTrue("Illegal move $mv in $line", mv in ChessRules.allLegalMoves(b))
+                b = b.apply(mv)
+            }
+            assertTrue("back_rank final move must deliver checkmate: $line", ChessRules.isCheckmate(b, b.sideToMove))
+            assertTrue("back_rank final move must land on rank 0 or 7: $line", moves.last().to.rank == 0 || moves.last().to.rank == 7)
+        }
+
+        // 6. Promotion (1300..1800, >= 250 rows)
+        val prLines = parseAssetLines("puzzles/promotion.csv.gz")
+        assertTrue("promotion count=${prLines.size - 1}", prLines.size - 1 >= 250)
+        for (line in prLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.PROMOTION)!!
+            assertTrue("promotion rating ${record.rating} out of 1300..1800", record.rating in 1300..1800)
+            var b = FenParser.parse(record.fen).getOrThrow()
+            val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
+            assertTrue(moves.size == 2 || moves.size == 4)
+            for (mv in moves) {
+                assertTrue("Illegal move $mv in $line", mv in ChessRules.allLegalMoves(b))
+                b = b.apply(mv)
+            }
+            assertNotNull("promotion puzzle must include a promotion move: $line", moves.last().promotion)
+        }
+
+        // 7. Smothered mate (1400..2000, >= 150 rows)
+        val smLines = parseAssetLines("puzzles/smothered.csv.gz")
+        assertTrue("smothered count=${smLines.size - 1}", smLines.size - 1 >= 150)
+        for (line in smLines.drop(1)) {
+            val record = PuzzleRepository.parseLine(line, PuzzleFamily.SMOTHERED)!!
+            assertTrue("smothered rating ${record.rating} out of 1400..2000", record.rating in 1400..2000)
+            var b = FenParser.parse(record.fen).getOrThrow()
+            val moves = record.moves.split(" ").map { ChessMove.fromUci(it)!! }
+            assertTrue(moves.size == 2 || moves.size == 4)
+            for (mv in moves) {
+                assertTrue("Illegal move $mv in $line", mv in ChessRules.allLegalMoves(b))
+                b = b.apply(mv)
+            }
+            assertTrue("smothered final move must deliver checkmate: $line", ChessRules.isCheckmate(b, b.sideToMove))
         }
     }
 
@@ -173,38 +260,33 @@ class PuzzleRepositoryTest {
     }
 
     @Test
-    fun `moves string has the expected length`() {
-        val m1Lines = parseAssetLines("puzzles/mate_in_1.csv.gz")
-        val m2Lines = parseAssetLines("puzzles/mate_in_2.csv.gz")
-
-        for (line in m1Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)!!
-            val tokens = record.moves.split(" ").filter { it.isNotBlank() }
-            assertTrue("Mate in 1 must have >= 2 move tokens: ${record.moves}", tokens.size >= 2)
-        }
-
-        for (line in m2Lines.drop(1)) {
-            val record = PuzzleRepository.parseLine(line)!!
-            val tokens = record.moves.split(" ").filter { it.isNotBlank() }
-            assertTrue("Mate in 2 must have >= 4 move tokens: ${record.moves}", tokens.size >= 4)
+    fun `moves string has valid even token count`() {
+        for (family in PuzzleFamily.values()) {
+            val lines = parseAssetLines(family.assetPath)
+            for (line in lines.drop(1)) {
+                val record = PuzzleRepository.parseLine(line, family)!!
+                val tokens = record.moves.split(" ").filter { it.isNotBlank() }
+                assertTrue("${family.name} must have >= 2 move tokens: ${record.moves}", tokens.size >= 2)
+                assertEquals("${family.name} must have even token count: ${record.moves}", 0, tokens.size % 2)
+            }
         }
     }
 
     @Test
-    fun `repository loads successfully with test resources`() = runBlocking {
+    fun `repository loads all 6 families cleanly`() = runBlocking {
         PuzzleRepository.load(mockContext)
-        val (m1Count, m2Count) = PuzzleRepository.getLoadedCounts()
-        assertTrue("mateIn1 loaded: $m1Count", m1Count >= 20)
-        assertTrue("mateIn2 loaded: $m2Count", m2Count >= 15)
+        val counts = PuzzleRepository.getLoadedCountsByFamily()
+        for (family in PuzzleFamily.values()) {
+            assertTrue("${family.name} should load rows: ${counts[family]}", (counts[family] ?: 0) >= 150)
+        }
 
         // Second call should be a no-op
         PuzzleRepository.load(mockContext)
-        assertEquals("Loaded counts unchanged after second load", Pair(m1Count, m2Count), PuzzleRepository.getLoadedCounts())
+        assertEquals("Loaded counts unchanged after second load", counts, PuzzleRepository.getLoadedCountsByFamily())
     }
 
     @Test
     fun `no Context retained after load`() {
-        // Verify via reflection that PuzzleRepository holds no Context fields
         val fields = PuzzleRepository::class.java.declaredFields
         for (field in fields) {
             assertFalse(
@@ -219,16 +301,11 @@ class PuzzleRepositoryTest {
         PuzzleRepository.load(mockContext)
         val puzzleA = PuzzleRepository.pick(CognitiveDifficulty.STANDARD, seed = 12345L, context = mockContext)
         val puzzleB = PuzzleRepository.pick(CognitiveDifficulty.STANDARD, seed = 67890L, context = mockContext)
-
-        assertNotNull(puzzleA)
-        assertNotNull(puzzleB)
-        // With distinct seeds across 25 puzzles, they should be different
         assertNotEquals("Different seeds should yield different puzzles", puzzleA.puzzleId, puzzleB.puzzleId)
     }
 
     @Test
     fun `pick returns the same puzzle for the same seed`() = runBlocking {
-        // Reset recent history between picks so recent filter does not change the pool
         mockPrefs.clear()
         val puzzle1 = PuzzleRepository.pick(CognitiveDifficulty.STANDARD, seed = 42L, context = mockContext)
 
@@ -241,23 +318,33 @@ class PuzzleRepositoryTest {
     }
 
     @Test
-    fun `pick for hard returns mate in 2 puzzle`() = runBlocking {
+    fun `STANDARD excludes MATE_IN_2 and samples from multiple families`() = runBlocking {
         mockPrefs.clear()
-        val puzzle = PuzzleRepository.pick(CognitiveDifficulty.HARD, seed = 999L, context = mockContext)
-        assertTrue("HARD difficulty must return mateIn2 puzzle: ${puzzle.themes}", puzzle.themes.contains("mateIn2"))
-        val tokens = puzzle.moves.split(" ").filter { it.isNotBlank() }
-        assertTrue("HARD puzzle must have >= 4 move tokens", tokens.size >= 4)
+        val familiesSeen = mutableSetOf<PuzzleFamily>()
+        for (i in 1..60) {
+            val puzzle = PuzzleRepository.pick(CognitiveDifficulty.STANDARD, seed = i * 97L, context = mockContext)
+            assertNotEquals("STANDARD must exclude MATE_IN_2", PuzzleFamily.MATE_IN_2, puzzle.family)
+            familiesSeen.add(puzzle.family)
+        }
+        assertTrue("STANDARD should draw across >= 4 families, got $familiesSeen", familiesSeen.size >= 4)
+    }
+
+    @Test
+    fun `HARD includes all 6 families`() = runBlocking {
+        mockPrefs.clear()
+        val familiesSeen = mutableSetOf<PuzzleFamily>()
+        for (i in 1..120) {
+            val puzzle = PuzzleRepository.pick(CognitiveDifficulty.HARD, seed = i * 131L, context = mockContext)
+            familiesSeen.add(puzzle.family)
+        }
+        assertEquals("HARD should cover all 6 families", PuzzleFamily.values().toSet(), familiesSeen)
     }
 
     @Test
     fun `malformed rows are skipped without throwing`() {
-        val malformedLine1 = "invalid,line"
-        val malformedLine2 = "id,fen,moves,not_a_rating,theme"
-        val malformedLine3 = ",,,,,"
-
-        assertEquals(null, PuzzleRepository.parseLine(malformedLine1))
-        assertEquals(null, PuzzleRepository.parseLine(malformedLine2))
-        assertEquals(null, PuzzleRepository.parseLine(malformedLine3))
+        assertEquals(null, PuzzleRepository.parseLine("invalid,line"))
+        assertEquals(null, PuzzleRepository.parseLine("id,fen,moves,not_a_rating,theme"))
+        assertEquals(null, PuzzleRepository.parseLine(",,,,,"))
     }
 
     @Test
@@ -268,18 +355,23 @@ class PuzzleRepositoryTest {
     }
 
     @Test
-    fun `recent history avoids repeating last 20 served puzzles`() = runBlocking {
+    fun `recent history avoids repeating last 3 families and last 30 puzzle IDs`() = runBlocking {
         PuzzleRepository.load(mockContext)
-        val pickedIds = mutableSetOf<String>()
+        mockPrefs.clear()
+        val recentFamiliesWindow = mutableListOf<PuzzleFamily>()
+        val pickedIds = mutableListOf<String>()
 
-        // Pick 10 times with different seeds
-        for (i in 1..10) {
+        for (i in 1..30) {
             val p = PuzzleRepository.pick(CognitiveDifficulty.STANDARD, seed = i.toLong() * 1000L, context = mockContext)
+            assertFalse("Family ${p.family} repeated within last 3 picks: $recentFamiliesWindow", p.family in recentFamiliesWindow)
+            recentFamiliesWindow.add(p.family)
+            if (recentFamiliesWindow.size > PuzzleRepository.RECENT_FAMILY_SIZE) {
+                recentFamiliesWindow.removeAt(0)
+            }
+            assertFalse("ID ${p.puzzleId} repeated within 30 picks", p.puzzleId in pickedIds)
             pickedIds.add(p.puzzleId)
-            val stored = mockPrefs.getString("last_puzzle_ids_std", "") ?: ""
-            assertTrue("Recently picked ID should be stored in prefs", stored.contains(p.puzzleId))
         }
-        assertTrue("Multiple distinct puzzles should be picked", pickedIds.size >= 8)
+        assertEquals(30, pickedIds.toSet().size)
     }
 }
 

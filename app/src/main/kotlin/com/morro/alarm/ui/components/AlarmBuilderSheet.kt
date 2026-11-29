@@ -1296,7 +1296,7 @@ private fun VoiceExpandedContent(
                         CognitiveChallenge.MATH ->
                             if (diff == CognitiveDifficulty.STANDARD) "Quick sums & tables" else "2-digit × & 3-digit sums"
                         CognitiveChallenge.CHESS ->
-                            if (diff == CognitiveDifficulty.STANDARD) "Mate in 1" else "Mate in 2"
+                            if (diff == CognitiveDifficulty.STANDARD) "Tactics & Mate in 1" else "Hard tactics & Mate in 2"
                         CognitiveChallenge.SUDOKU -> sMode.detail
                     },
                     style = typo.bodyMedium,

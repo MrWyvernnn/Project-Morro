@@ -162,6 +162,8 @@ object MissedAlarmLog {
     private const val KEY_LAST_FIRED_VOLUME_RATIO = "alarm_last_fired_volume_ratio"
     private const val KEY_LAST_COMPLETED = "alarm_last_completed_at"
     private const val KEY_DISMISSED_EXPECTED = "alarm_log_dismissed_expected"
+    private const val KEY_RELAUNCH_CAP_RING_ID = "alarm_relaunch_cap_ring_id"
+    private const val KEY_RELAUNCH_CAP_AT = "alarm_relaunch_cap_at"
 
     /**
      * The occurrence that most recently rang, as its expected instant.
@@ -255,6 +257,30 @@ object MissedAlarmLog {
     /** Records that the person finished the gates and dismissed the ring. */
     fun recordCompleted(context: Context, atMillis: Long = System.currentTimeMillis()) {
         prefs(context).edit().putLong(KEY_LAST_COMPLETED, atMillis).apply()
+    }
+
+    /**
+     * Records locally that the FSI gate-relaunch loop hit its retry cap and stopped looping
+     * (audio + foreground notification stay active). Offline, no network, SharedPreferences only.
+     */
+    fun recordRelaunchCapReached(
+        context: Context,
+        ringId: String,
+        atMillis: Long = System.currentTimeMillis(),
+    ) {
+        prefs(context).edit()
+            .putString(KEY_RELAUNCH_CAP_RING_ID, ringId)
+            .putLong(KEY_RELAUNCH_CAP_AT, atMillis)
+            .apply()
+        Log.e(TAG, "Gate relaunch cap reached for ringId=$ringId on ${Build.MANUFACTURER} ${Build.MODEL}")
+    }
+
+    /** Returns `(ringId, timestampMs)` of the most recent relaunch-cap hit, or null. */
+    fun lastRelaunchCapReached(context: Context): Pair<String, Long>? {
+        val p = prefs(context)
+        val ringId = p.getString(KEY_RELAUNCH_CAP_RING_ID, null)?.takeIf { it.isNotBlank() } ?: return null
+        val at = p.getLong(KEY_RELAUNCH_CAP_AT, 0L)
+        return ringId to at
     }
 
     fun recordLateFire(
@@ -463,6 +489,8 @@ object MissedAlarmLog {
         editor.remove(KEY_DISMISSED_EXPECTED)
         editor.remove(KEY_HANDLED_OCCURRENCE)
         editor.remove(KEY_LAST_FIRED_VOLUME_RATIO)
+        editor.remove(KEY_RELAUNCH_CAP_RING_ID)
+        editor.remove(KEY_RELAUNCH_CAP_AT)
         editor.apply()
     }
 }

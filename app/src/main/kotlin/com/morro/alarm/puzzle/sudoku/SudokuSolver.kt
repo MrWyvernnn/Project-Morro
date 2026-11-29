@@ -110,6 +110,9 @@ object SudokuSolver {
      * backtracking). Returns `true` only if every empty cell in [grid] can be filled in sequence
      * without ambiguity.
      */
+    fun canSolveByNakedAndHiddenSingles(grid: SudokuGrid): Boolean = isLogicallySolvable(grid)
+
+    /** @see canSolveByNakedAndHiddenSingles */
     fun isLogicallySolvable(grid: SudokuGrid): Boolean {
         var current = grid
         val remaining = current.emptyCells().toMutableSet()

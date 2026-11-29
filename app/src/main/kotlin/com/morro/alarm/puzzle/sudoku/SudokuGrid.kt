@@ -1,7 +1,7 @@
 package com.morro.alarm.puzzle.sudoku
 
 /**
- * Immutable 2D Sudoku grid. Supports 4×4 (2×2 boxes) and 9×9 (3×3 boxes).
+ * Immutable 2D Sudoku grid. Supports 4×4 (2×2 boxes), 6×6 (2×3 boxes), and 9×9 (3×3 boxes).
  * Cell value 0 means empty.
  */
 data class SudokuGrid(

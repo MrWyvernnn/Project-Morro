@@ -53,11 +53,17 @@ fun SudokuKeypad(
     remainingCounts: Map<Int, Int> = emptyMap(),
     notesMode: Boolean = false,
 ) {
-    require(maxDigit == 4 || maxDigit == 9) { "SudokuKeypad only supports maxDigit 4 or 9 (got $maxDigit)" }
+    require(maxDigit == 4 || maxDigit == 6 || maxDigit == 9) {
+        "SudokuKeypad only supports maxDigit 4, 6, or 9 (got $maxDigit)"
+    }
 
     val items: List<List<KeypadAction>> = when (maxDigit) {
         4 -> listOf(
             listOf(1, 2, 3, 4).map { KeypadAction.Digit(it) } + KeypadAction.Clear
+        )
+        6 -> listOf(
+            listOf(1, 2, 3).map { KeypadAction.Digit(it) },
+            listOf(4, 5, 6).map { KeypadAction.Digit(it) } + KeypadAction.Clear
         )
         else -> listOf(
             listOf(1, 2, 3, 4, 5).map { KeypadAction.Digit(it) },
@@ -107,7 +113,7 @@ fun SudokuKeypad(
 }
 
 /**
- * Overload for [SudokuMode] (`EASY` = 4 digits, `MEDIUM` / `HARD` = 9 digits).
+ * Overload for [SudokuMode] (`EASY` = 4 digits, `MEDIUM` = 6 digits, `HARD` = 9 digits).
  */
 @Composable
 fun SudokuKeypad(
@@ -119,7 +125,11 @@ fun SudokuKeypad(
     remainingCounts: Map<Int, Int> = emptyMap(),
     notesMode: Boolean = false,
 ) = SudokuKeypad(
-    maxDigit = if (mode == SudokuMode.EASY) 4 else 9,
+    maxDigit = when (mode) {
+        SudokuMode.EASY -> 4
+        SudokuMode.MEDIUM -> 6
+        SudokuMode.HARD -> 9
+    },
     onDigitClick = onDigitClick,
     onClearClick = onClearClick,
     modifier = modifier,

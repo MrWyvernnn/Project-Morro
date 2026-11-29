@@ -62,6 +62,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.morro.alarm.puzzle.sudoku.RemovalPattern
 import com.morro.alarm.puzzle.sudoku.SudokuGenerator
 import com.morro.alarm.puzzle.sudoku.SudokuGrid
 import com.morro.alarm.puzzle.sudoku.SudokuMode
@@ -474,8 +475,10 @@ fun SudokuGateScreen(
     puzzle: SudokuPuzzle? = null,
     mode: SudokuMode = SudokuMode.EASY,
     seed: Long = rememberSaveable { System.currentTimeMillis() },
+    pattern: RemovalPattern? = null,
     onUserAction: () -> Unit = {},
-    onGenerationFailed: () -> Unit = {}
+    onGenerationFailed: () -> Unit = {},
+    onSolvedStats: ((wrongAttempts: Int) -> Unit)? = null,
 ) {
     val colors = morroColors()
     val typo = morroTypography()
@@ -486,9 +489,16 @@ fun SudokuGateScreen(
     val currentOnGateSolved by rememberUpdatedState(onGateSolved)
     val currentOnUserAction by rememberUpdatedState(onUserAction)
     val currentOnGenerationFailed by rememberUpdatedState(onGenerationFailed)
+    val currentOnSolvedStats by rememberUpdatedState(onSolvedStats)
 
-    val activePuzzleResult = remember(puzzle, seed, mode) {
-        runCatching { puzzle ?: SudokuGenerator.generate(seed, mode) }
+    val activePuzzleResult = remember(puzzle, seed, mode, pattern) {
+        runCatching {
+            puzzle ?: if (pattern != null) {
+                SudokuGenerator.generate(seed, mode, pattern)
+            } else {
+                SudokuGenerator.generate(seed, mode)
+            }
+        }
     }
     val activePuzzle = activePuzzleResult.getOrNull()
 
@@ -514,6 +524,7 @@ fun SudokuGateScreen(
     var isSolved by rememberSaveable(activePuzzle) { mutableStateOf(false) }
 
     var undoStack by remember(activePuzzle) { mutableStateOf<List<SudokuSnapshot>>(emptyList()) }
+    var wrongAttempts by rememberSaveable(activePuzzle) { mutableStateOf(0) }
     var lastEnteredCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val entryPop = remember { Animatable(1f) }
     val gridShakeOffset = remember { Animatable(0f) }
@@ -544,6 +555,7 @@ fun SudokuGateScreen(
         if (!isSolved && (currentGrid == activePuzzle.solution || SudokuGrid.isSolved(currentGrid))) {
             isSolved = true
             selectedCell = null
+            currentOnSolvedStats?.invoke(wrongAttempts)
             currentOnGateSolved()
         }
     }
@@ -584,6 +596,7 @@ fun SudokuGateScreen(
                             }
                         }
                         if (!isCorrect) {
+                            wrongAttempts++
                             // Keep wrong digit visible with conflict state — never auto-clear
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (!reducedMotion) {

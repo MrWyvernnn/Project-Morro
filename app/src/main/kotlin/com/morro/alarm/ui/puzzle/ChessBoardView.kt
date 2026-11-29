@@ -70,6 +70,7 @@ import com.morro.alarm.puzzle.chess.Color as PieceColor
 import com.morro.alarm.puzzle.chess.FenParser
 import com.morro.alarm.puzzle.chess.Piece
 import com.morro.alarm.puzzle.chess.PieceType
+import com.morro.alarm.puzzle.chess.PuzzleFamily
 import com.morro.alarm.puzzle.chess.PuzzleRecord
 import com.morro.alarm.puzzle.chess.Square
 import com.morro.alarm.ui.motion.MorroMotion
@@ -134,7 +135,8 @@ fun ChessBoardView(
     onMoveAttempt: ((from: Square, to: Square) -> MoveResult?)? = null,
     onUserInteraction: () -> Unit = {},
     onPuzzleSolved: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSolvedStats: ((wrongAttempts: Int, hintUsed: Boolean) -> Unit)? = null,
 ) {
     val reducedMotion = rememberReducedMotion()
     val haptic = LocalHapticFeedback.current
@@ -147,6 +149,7 @@ fun ChessBoardView(
     val currentOnMoveAttempt by rememberUpdatedState(onMoveAttempt)
     val currentOnUserInteraction by rememberUpdatedState(onUserInteraction)
     val currentOnPuzzleSolved by rememberUpdatedState(onPuzzleSolved)
+    val currentOnSolvedStats by rememberUpdatedState(onSolvedStats)
 
     val puzzleMoves = remember(puzzleRecord.moves) {
         puzzleRecord.moves.trim().split("\\s+".toRegex()).filter { it.isNotBlank() }
@@ -166,6 +169,16 @@ fun ChessBoardView(
     var lastMoveUci by rememberSaveable(puzzleRecord.puzzleId) { mutableStateOf<String?>(null) }
     var currentStepIndex by rememberSaveable(puzzleRecord.puzzleId) { mutableIntStateOf(1) }
     var isSolved by rememberSaveable(puzzleRecord.puzzleId) { mutableStateOf(false) }
+    var wrongAttemptCount by rememberSaveable(puzzleRecord.puzzleId) { mutableIntStateOf(0) }
+    var totalWrongAttempts by rememberSaveable(puzzleRecord.puzzleId) { mutableIntStateOf(0) }
+    var hintUsed by rememberSaveable(puzzleRecord.puzzleId) { mutableStateOf(false) }
+
+    val hintSquare = remember(puzzleMoves, currentStepIndex, wrongAttemptCount) {
+        hintSquareForAttempt(puzzleMoves, currentStepIndex, wrongAttemptCount)
+    }
+    LaunchedEffect(hintSquare) {
+        if (hintSquare != null) hintUsed = true
+    }
 
     val currentBoard = remember(savedFen, initialBoard) {
         FenParser.parse(savedFen).getOrNull() ?: initialBoard
@@ -211,6 +224,8 @@ fun ChessBoardView(
     }
 
     fun triggerWrongMove() {
+        wrongAttemptCount++
+        totalWrongAttempts++
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         selectedSquare = null
         legalDestinations = emptyList()
@@ -262,6 +277,7 @@ fun ChessBoardView(
         if (chosenReply == null) {
             isSolved = true
             isAnimating = false
+            currentOnSolvedStats?.invoke(totalWrongAttempts, hintUsed)
             currentOnPuzzleSolved()
             return
         }
@@ -269,6 +285,7 @@ fun ChessBoardView(
         delay(400)
         playAnimatedMove(boardBeforeReply, chosenReply)
         currentStepIndex = stepIdxAfterUserMove + 1
+        wrongAttemptCount = 0
         isAnimating = false
     }
 
@@ -301,9 +318,15 @@ fun ChessBoardView(
         val isCorrect = when {
             customResult == MoveResult.Incorrect -> false
             customResult == MoveResult.Correct || customResult == MoveResult.Solved -> true
-            totalUserMoves == 1 -> isCheckmate
-            isFinalStep -> (expectedUci != null && userMove.toUci() == expectedUci) || (expectedUci == null && isCheckmate)
-            else -> expectedUci != null && userMove.toUci() == expectedUci
+            else -> isPuzzleMoveCorrect(
+                family = puzzleRecord.family,
+                userMove = userMove,
+                expectedUci = expectedUci,
+                afterMove = afterMove,
+                isCheckmate = isCheckmate,
+                totalUserMoves = totalUserMoves,
+                isFinalStep = isFinalStep,
+            )
         }
 
         if (!isCorrect) {
@@ -321,7 +344,7 @@ fun ChessBoardView(
 
             val updatedBoard = playAnimatedMove(currentBoard, userMove)
             val solvedNow = if (totalUserMoves == 1) {
-                isCheckmate || customResult == MoveResult.Solved
+                true
             } else {
                 isFinalStep || isCheckmate || customResult == MoveResult.Solved
             }
@@ -329,6 +352,7 @@ fun ChessBoardView(
             if (solvedNow) {
                 isSolved = true
                 isAnimating = false
+                currentOnSolvedStats?.invoke(totalWrongAttempts, hintUsed)
                 currentOnPuzzleSolved()
             } else {
                 playOpponentReply(updatedBoard, currentStepIndex + 1)
@@ -413,10 +437,10 @@ fun ChessBoardView(
     }
 
     val sideLine = if (playerColor == PieceColor.WHITE) "White to move" else "Black to move"
-    val helperLine = if (totalUserMoves == 2) {
-        "Mate in 2 · Find the exact winning line"
+    val helperLine = if (hintSquare != null) {
+        "Hint · Try moving the highlighted piece"
     } else {
-        "Mate in 1 · Any delivering checkmate passes"
+        puzzleRecord.family.helperHint
     }
 
     Column(
@@ -540,6 +564,22 @@ fun ChessBoardView(
                             drawRect(
                                 color = selectedRingColor,
                                 topLeft = Offset(squareTopLeft.x + halfSel, squareTopLeft.y + halfSel),
+                                size = Size(squareSizePx - selectRingPx, squareSizePx - selectRingPx),
+                                style = Stroke(width = selectRingPx)
+                            )
+                        }
+
+                        // 4b. Piece hint after 3 wrong attempts (from-square only, never destination)
+                        if (square == hintSquare && square != selectedSquare) {
+                            drawRect(
+                                color = honey.copy(alpha = 0.22f),
+                                topLeft = squareTopLeft,
+                                size = sqSize
+                            )
+                            val halfHint = selectRingPx / 2f
+                            drawRect(
+                                color = selectedRingColor,
+                                topLeft = Offset(squareTopLeft.x + halfHint, squareTopLeft.y + halfHint),
                                 size = Size(squareSizePx - selectRingPx, squareSizePx - selectRingPx),
                                 style = Stroke(width = selectRingPx)
                             )
@@ -894,6 +934,60 @@ internal fun resolveTappedChessSquare(
         }
     }
     return closestSquare
+}
+
+/**
+ * Family-aware tactical move verification:
+ * - [PuzzleFamily.PROMOTION]: on any promoting move, accepts ANY legal promotion from the same
+ *   origin square to the same destination square; preparatory moves must match [expectedUci].
+ * - Mate families ([PuzzleFamily.isMateFamily] == true): 1-move puzzles accept ANY legal
+ *   checkmate; 2-move puzzles accept [expectedUci] or any alternative forced mate-in-2 on move 1,
+ *   and ANY delivering checkmate on the final move.
+ * - Tactical families ([PuzzleFamily.WIN_MATERIAL]): requires exact UCI match to [expectedUci].
+ */
+internal fun isPuzzleMoveCorrect(
+    family: PuzzleFamily,
+    userMove: ChessMove,
+    expectedUci: String?,
+    afterMove: ChessBoard,
+    isCheckmate: Boolean,
+    totalUserMoves: Int,
+    isFinalStep: Boolean,
+): Boolean {
+    val expectedMove = expectedUci?.let { ChessMove.fromUci(it) }
+    if (family == PuzzleFamily.PROMOTION) {
+        if (expectedMove?.promotion != null) {
+            return userMove.promotion != null &&
+                userMove.from == expectedMove.from &&
+                userMove.to == expectedMove.to
+        }
+        return expectedUci != null && userMove.toUci() == expectedUci
+    }
+    if (family.isMateFamily) {
+        return when {
+            totalUserMoves == 1 -> isCheckmate
+            isFinalStep -> isCheckmate || (expectedUci != null && userMove.toUci() == expectedUci)
+            else -> (expectedUci != null && userMove.toUci() == expectedUci) ||
+                (!isCheckmate && ChessRules.isForcedMateInTwo(afterMove))
+        }
+    }
+    return expectedUci != null && userMove.toUci() == expectedUci
+}
+
+/**
+ * After [WRONG_ATTEMPTS_FOR_HINT] wrong attempts on the current move, reveals the origin square
+ * of the piece to move (never the destination square).
+ */
+internal const val WRONG_ATTEMPTS_FOR_HINT = 3
+
+internal fun hintSquareForAttempt(
+    puzzleMoves: List<String>,
+    currentStepIndex: Int,
+    wrongAttemptCount: Int,
+): Square? {
+    if (wrongAttemptCount < WRONG_ATTEMPTS_FOR_HINT) return null
+    val expected = puzzleMoves.getOrNull(currentStepIndex) ?: return null
+    return ChessMove.fromUci(expected)?.from
 }
 
 private fun coordsToSquare(col: Int, row: Int, isFlipped: Boolean): Square {

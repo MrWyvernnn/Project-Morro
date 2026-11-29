@@ -16,8 +16,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import com.morro.alarm.puzzle.chess.PuzzleFamily
 import com.morro.alarm.puzzle.chess.PuzzleRecord
 import com.morro.alarm.puzzle.chess.PuzzleRepository
+import com.morro.alarm.puzzle.sudoku.RemovalPattern
+import com.morro.alarm.puzzle.sudoku.SudokuHistoryPrefs
 import com.morro.alarm.puzzle.sudoku.SudokuMode
 import com.morro.alarm.ui.puzzle.ChessBoardView
 import com.morro.alarm.ui.puzzle.CognitiveChallenge
@@ -89,9 +92,18 @@ import kotlinx.coroutines.launch
 /**
  * AlarmActivity: Full-screen alarm that runs the wake-up verification gates:
  *
- *   - VOICE_MEMO: Math/Affirmation Puzzle -> Playing Voice Commitment -> Tomorrow's Memo.
+ *   - VOICE_MEMO: Math/Chess/Sudoku Puzzle -> Playing Voice Commitment -> Tomorrow's Memo.
  *   - QR_BARCODE: 30s grace window at the shared duck level -> QR/Barcode Scanner -> Tomorrow's Memo.
  *   - PHOTO_OBJECT: 30s grace window at the shared duck level -> 30-Item Photo Recognition -> Tomorrow's Memo.
+ *
+ * Gate-liveness contract and honest reliability limits:
+ *   - Persists monotonic `gate_resumed_at` / `gate_paused_at` timestamps synchronously so
+ *     [AlarmForegroundService] enforces the invariant that a gate returns via FSI notification
+ *     (and best-effort `startActivity`) when buried (Home, Recents, or screen-off + fingerprint
+ *     unlock), capped at 5 consecutive failed attempts.
+ *   - Survives Back, Home, Recents swipe, and screen lock/unlock during an active ring. Does NOT
+ *     survive a manual Force Stop in Android Settings, which terminates the process and clears all
+ *     scheduled alarms; [MainActivity] re-arms stale alarms on next app launch.
  */
 class AlarmActivity : ComponentActivity() {
 
@@ -120,6 +132,13 @@ class AlarmActivity : ComponentActivity() {
 
     /** The choice that was just missed, tinted until the next puzzle. -1 means nothing missed. */
     private var wrongChoice by mutableIntStateOf(-1)
+    private var mathWrongAttempts = 0
+    private var gateOpenedAtElapsedMs = 0L
+
+    // Solve telemetry captured from Chess / Sudoku callbacks (Math uses mathWrongAttempts)
+    private var lastSolvedFamily: String? = null
+    private var lastSolvedWrongAttempts: Int = 0
+    private var lastSolvedHintUsed: Boolean = false
 
     // Recording gate state for tomorrow's commitment
     private var isRecording by mutableStateOf(false)
@@ -161,6 +180,17 @@ class AlarmActivity : ComponentActivity() {
          * [GateSilenceController.DUCKED_VOLUME].
          */
         const val KEY_GATE_SILENCED = "gate_silenced"
+
+        /**
+         * Monotonic elapsedRealtime of the last [onResume] / [onPause] for the gate activity.
+         * Written with commit() so the FSI liveness watchdog in [AlarmForegroundService] can
+         * read them synchronously across process memory.
+         *
+         * [KEY_GATE_PAUSED_AT] is reset to 0L when the gate resumes so the watchdog can
+         * tell "gate is on screen now" from "gate was last seen N ms ago".
+         */
+        const val KEY_GATE_RESUMED_AT = "gate_resumed_at"
+        const val KEY_GATE_PAUSED_AT  = "gate_paused_at"
     }
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -280,6 +310,9 @@ class AlarmActivity : ComponentActivity() {
         // deadline came back from the bundle and startSession() leaves it untouched.
         if (gateState == AlarmGateState.PUZZLE) {
             silenceController.startSession()
+        }
+        if (gateOpenedAtElapsedMs == 0L) {
+            gateOpenedAtElapsedMs = SystemClock.elapsedRealtime()
         }
 
         setContent {
@@ -436,11 +469,15 @@ class AlarmActivity : ComponentActivity() {
         val question = currentQuestion ?: return
         if (!MathEngine.isCorrect(choice, question)) {
             wrongChoice = choice
+            mathWrongAttempts++
             return
         }
         wrongChoice = -1
         problemsSolved++
         if (problemsSolved >= totalProblems) {
+            lastSolvedFamily = "MATH_${resolvedMathDifficulty().name}"
+            lastSolvedWrongAttempts = mathWrongAttempts
+            lastSolvedHintUsed = false
             completePuzzle()
         } else {
             nextQuestion()
@@ -449,6 +486,19 @@ class AlarmActivity : ComponentActivity() {
 
     /** Math/Chess/Sudoku solved for Voice Memo gate -> silence alarm, play commitment memo. */
     private fun completePuzzle() {
+        val elapsedMs = if (gateOpenedAtElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - gateOpenedAtElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val recordedFamily = lastSolvedFamily ?: CognitivePrefs.getChallenge(this).name
+        SolveTelemetry.record(
+            context = this,
+            family = recordedFamily,
+            elapsedMs = elapsedMs,
+            wrongAttempts = lastSolvedWrongAttempts,
+            hintUsed = lastSolvedHintUsed,
+        )
         AlarmForegroundService.stopFloorWatchdog(this)
         restoreVolumeUnconditional()
         gateState = AlarmGateState.PLAYING_MEMO
@@ -486,6 +536,18 @@ class AlarmActivity : ComponentActivity() {
 
     /** QR or Photo mission solved -> silence ring, proceed to tomorrow's memo. */
     private fun onMissionComplete() {
+        val elapsedMs = if (gateOpenedAtElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - gateOpenedAtElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        SolveTelemetry.record(
+            context = this,
+            family = gateState.name,
+            elapsedMs = elapsedMs,
+            wrongAttempts = 0,
+            hintUsed = false,
+        )
         AlarmForegroundService.stopFloorWatchdog(this)
         graceJob?.cancel()
         AlarmSoundPlayer.stop()
@@ -639,6 +701,8 @@ class AlarmActivity : ComponentActivity() {
         outState.putLong(KEY_GATE_HARD_RESTORE_AT, silenceController.hardRestoreAtMs)
         outState.putBoolean(KEY_GATE_BUDGET_SPENT, silenceController.budgetSpent)
         outState.putBoolean(KEY_GATE_SILENCED, silenceController.isSilenced)
+        outState.putInt("math_wrong_attempts", mathWrongAttempts)
+        outState.putLong("gate_opened_at_ms", gateOpenedAtElapsedMs)
         currentQuestion?.let { question ->
             outState.putString(KEY_QUESTION_TEXT, question.text)
             outState.putInt(KEY_QUESTION_ANSWER, question.answer)
@@ -651,6 +715,8 @@ class AlarmActivity : ComponentActivity() {
         val restoredGate = runCatching { AlarmGateState.valueOf(name) }.getOrNull() ?: return false
         gateState = restoredGate
         problemsSolved = state.getInt(KEY_PROBLEMS_SOLVED, 0)
+        mathWrongAttempts = state.getInt("math_wrong_attempts", 0)
+        gateOpenedAtElapsedMs = state.getLong("gate_opened_at_ms", 0L)
         val text = state.getString(KEY_QUESTION_TEXT)
         val answer = state.getInt(KEY_QUESTION_ANSWER, Int.MIN_VALUE)
         currentQuestion = if (text != null && answer != Int.MIN_VALUE) {
@@ -666,6 +732,22 @@ class AlarmActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isForegroundActive = true
+
+        // Re-apply lock-screen flags on every resume so a fingerprint-unlock that buried this
+        // activity and then re-surfaces it still keeps the gate on the keyguard.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
+        // Write a monotonic timestamp so the FSI liveness watchdog in AlarmForegroundService
+        // can distinguish "gate is on screen" from "gate was buried".  commit() is intentional:
+        // the watchdog in the service reads this across process memory and must see it immediately.
+        getSharedPreferences("morro_prefs", MODE_PRIVATE).edit()
+            .putLong(KEY_GATE_RESUMED_AT, android.os.SystemClock.elapsedRealtime())
+            .putLong(KEY_GATE_PAUSED_AT, 0L)
+            .commit()
+
         // A permission dialog or a pulled-down shade pauses and resumes this activity. Restarting
         // the player from the top made the ringtone jump back to its first note every time, so the
         // tone is only (re)started when nothing is playing.
@@ -728,8 +810,21 @@ class AlarmActivity : ComponentActivity() {
         // Must complete gates; back does nothing.
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isGateUnsolvedAndRinging() && AlarmForegroundService.isPersistedRingActive(this)) {
+            Log.w(TAG, "onUserLeaveHint while gate unsolved; requesting FSI relaunch")
+            AlarmForegroundService.requestImmediateRelaunch(this)
+        }
+    }
+
     override fun onPause() {
         isForegroundActive = false
+        // Write the paused-at timestamp so the FSI liveness watchdog can measure absence duration.
+        // commit() is intentional: the watchdog runs in the service and must see this immediately.
+        getSharedPreferences("morro_prefs", MODE_PRIVATE).edit()
+            .putLong(KEY_GATE_PAUSED_AT, android.os.SystemClock.elapsedRealtime())
+            .commit()
         super.onPause()
         restoreVolumeUnconditional()
     }
@@ -879,18 +974,26 @@ class AlarmActivity : ComponentActivity() {
 
                     when (cognitiveChallenge) {
                         CognitiveChallenge.CHESS -> {
+                            val chessSeed = rememberSaveable { System.currentTimeMillis() }
                             var chessPuzzle by rememberSaveable(stateSaver = androidx.compose.runtime.saveable.Saver(
-                                save = { puzzle: PuzzleRecord? -> puzzle?.let { listOf(it.puzzleId, it.fen, it.moves, it.rating.toString(), it.themes) } },
+                                save = { puzzle: PuzzleRecord? ->
+                                    puzzle?.let { listOf(it.puzzleId, it.fen, it.moves, it.rating.toString(), it.themes, it.family.name) }
+                                },
                                 restore = { list: List<String> ->
-                                    if (list.size >= 5) PuzzleRecord(list[0], list[1], list[2], list[3].toIntOrNull() ?: 1000, list[4])
-                                    else null
+                                    if (list.size >= 5) {
+                                        val fam = list.getOrNull(5)?.let { runCatching { PuzzleFamily.valueOf(it) }.getOrNull() }
+                                            ?: PuzzleFamily.fromThemes(list[4])
+                                        PuzzleRecord(list[0], list[1], list[2], list[3].toIntOrNull() ?: 1000, list[4], fam)
+                                    } else {
+                                        null
+                                    }
                                 }
                             )) {
                                 mutableStateOf<PuzzleRecord?>(null)
                             }
                             var chessLoadFailed by remember { mutableStateOf(false) }
 
-                            LaunchedEffect(Unit) {
+                            LaunchedEffect(chessSeed) {
                                 if (chessPuzzle == null && !chessLoadFailed) {
                                     try {
                                         val picked = PuzzleRepository.pick(
@@ -898,7 +1001,7 @@ class AlarmActivity : ComponentActivity() {
                                                 com.morro.alarm.puzzle.chess.CognitiveDifficulty.HARD
                                             else
                                                 com.morro.alarm.puzzle.chess.CognitiveDifficulty.STANDARD,
-                                            seed = System.currentTimeMillis(),
+                                            seed = chessSeed,
                                             context = this@AlarmActivity
                                         )
                                         chessPuzzle = picked
@@ -940,6 +1043,11 @@ class AlarmActivity : ComponentActivity() {
                                                 board = initialBoard,
                                                 puzzleRecord = puzzle,
                                                 onUserInteraction = { onGateUserAction() },
+                                                onSolvedStats = { wrongs, usedHint ->
+                                                    lastSolvedFamily = puzzle.family.name
+                                                    lastSolvedWrongAttempts = wrongs
+                                                    lastSolvedHintUsed = usedHint
+                                                },
                                                 onPuzzleSolved = {
                                                     completePuzzle()
                                                 },
@@ -976,7 +1084,24 @@ class AlarmActivity : ComponentActivity() {
                         }
 
                         CognitiveChallenge.SUDOKU -> {
-                            var sudokuSeed by rememberSaveable { mutableStateOf(System.currentTimeMillis()) }
+                            val sudokuSelection by rememberSaveable(
+                                stateSaver = androidx.compose.runtime.saveable.Saver(
+                                    save = { pair: Pair<Long, RemovalPattern> ->
+                                        listOf(pair.first.toString(), pair.second.name)
+                                    },
+                                    restore = { list: List<String> ->
+                                        val restoredSeed = list.getOrNull(0)?.toLongOrNull() ?: System.currentTimeMillis()
+                                        val restoredPattern = list.getOrNull(1)
+                                            ?.let { runCatching { RemovalPattern.valueOf(it) }.getOrNull() }
+                                            ?: RemovalPattern.SCATTERED
+                                        restoredSeed to restoredPattern
+                                    }
+                                )
+                            ) {
+                                mutableStateOf(SudokuHistoryPrefs.pickNextSeedAndPattern(this@AlarmActivity))
+                            }
+                            val sudokuSeed = sudokuSelection.first
+                            val sudokuPattern = sudokuSelection.second
                             val sudokuMode = remember { CognitivePrefs.getSudokuMode(this@AlarmActivity) }
                             var sudokuFailed by remember { mutableStateOf(false) }
 
@@ -1003,6 +1128,12 @@ class AlarmActivity : ComponentActivity() {
                                         SudokuGateScreen(
                                             mode = sudokuMode,
                                             seed = sudokuSeed,
+                                            pattern = sudokuPattern,
+                                            onSolvedStats = { wrongs ->
+                                                lastSolvedFamily = "SUDOKU_${sudokuMode.name}_${sudokuPattern.name}"
+                                                lastSolvedWrongAttempts = wrongs
+                                                lastSolvedHintUsed = false
+                                            },
                                             onGateSolved = {
                                                 completePuzzle()
                                             },

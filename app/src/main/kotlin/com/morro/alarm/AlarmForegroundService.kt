@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.media.AudioDeviceCallback
@@ -74,6 +76,7 @@ class AlarmForegroundService : Service() {
         const val NOTIFICATION_ID = 1002
         const val TAG = "AlarmForegroundService"
         const val ACTION_STOP_FLOOR_WATCHDOG = "com.morro.alarm.ACTION_STOP_FLOOR_WATCHDOG"
+        const val ACTION_RELAUNCH_GATE = "com.morro.alarm.ACTION_RELAUNCH_GATE"
         const val EXTRA_ALARM_ID = "com.morro.alarm.EXTRA_ALARM_ID"
         const val EXTRA_IS_RECOVERY = "com.morro.alarm.EXTRA_IS_RECOVERY"
 
@@ -82,6 +85,9 @@ class AlarmForegroundService : Service() {
         private const val KEY_RING_ID = "ring_session_id"
         private const val KEY_WATCHDOG_RELEASED_RING_ID = "watchdog_released_ring_id"
         private const val POLL_INTERVAL_MS = 500L
+        private const val LIVENESS_TICK_MS = 600L
+        private const val KEY_RELAUNCH_FAILED_COUNT = "relaunch_failed_count"
+        private const val RELAUNCH_REQUEST_CODE = 2003
 
         @Volatile
         private var releasedRingIdInProcess: String? = null
@@ -109,6 +115,9 @@ class AlarmForegroundService : Service() {
                 releasedRingIdInProcess = activeId
                 prefs(context).edit()
                     .putString(KEY_WATCHDOG_RELEASED_RING_ID, activeId)
+                    .remove(AlarmActivity.KEY_GATE_RESUMED_AT)
+                    .remove(AlarmActivity.KEY_GATE_PAUSED_AT)
+                    .remove(KEY_RELAUNCH_FAILED_COUNT)
                     .commit()
             }
             RingFloorStore(prefs(context)).clear()
@@ -116,6 +125,24 @@ class AlarmForegroundService : Service() {
                 context.startService(
                     Intent(context, AlarmForegroundService::class.java).apply {
                         action = ACTION_STOP_FLOOR_WATCHDOG
+                    }
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * Requests an immediate gate relaunch (e.g. from [AlarmActivity.onUserLeaveHint])
+         * routed through the foreground service's FSI notification path.
+         */
+        fun requestImmediateRelaunch(context: Context) {
+            if (!isPersistedRingActive(context)) return
+            val activeId = persistedRingId(context) ?: return
+            if (activeId == persistedReleasedRingId(context)) return
+            try {
+                context.startService(
+                    Intent(context, AlarmForegroundService::class.java).apply {
+                        action = ACTION_RELAUNCH_GATE
                     }
                 )
             } catch (_: Exception) {
@@ -137,6 +164,9 @@ class AlarmForegroundService : Service() {
                 val editor = prefs(context).edit()
                     .putBoolean(KEY_IS_ALARM_RINGING, false)
                     .remove(KEY_RING_ID)
+                    .remove(AlarmActivity.KEY_GATE_RESUMED_AT)
+                    .remove(AlarmActivity.KEY_GATE_PAUSED_AT)
+                    .remove(KEY_RELAUNCH_FAILED_COUNT)
                 if (activeId != null) {
                     editor.putString(KEY_WATCHDOG_RELEASED_RING_ID, activeId)
                 }
@@ -160,6 +190,8 @@ class AlarmForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watchdogJob: Job? = null
+    private var livenessJob: Job? = null          // gate liveness watchdog
+    private var screenReceiver: BroadcastReceiver? = null  // ACTION_SCREEN_ON / _OFF / USER_PRESENT
     private var audioManager: AudioManager? = null
     private var deviceCallback: AudioDeviceCallback? = null
 
@@ -182,6 +214,27 @@ class AlarmForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_FLOOR_WATCHDOG) {
             cancelFloorWatchdog()
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_RELAUNCH_GATE) {
+            val activeId = activeRingId ?: persistedRingId(this)
+            if (activeId != null &&
+                activeId != persistedReleasedRingId(this) &&
+                isPersistedRingActive(this)
+            ) {
+                val p = prefs(this)
+                val failed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+                if (!GateLivenessGuard.capReached(failed)) {
+                    val nextFailed = failed + 1
+                    p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, nextFailed).commit()
+                    performGateRelaunch(activeId, nextFailed, reason = "onUserLeaveHint")
+                    if (GateLivenessGuard.capReached(nextFailed)) {
+                        MissedAlarmLog.recordRelaunchCapReached(this, activeId)
+                        cancelLivenessWatchdog()
+                    }
+                }
+            }
             return START_NOT_STICKY
         }
 
@@ -244,6 +297,9 @@ class AlarmForegroundService : Service() {
             .commit()
 
         startFloorWatchdogIfNeeded(resolvedRingId)
+        // Reset the consecutive-failure counter for every legitimately new ring.
+        prefs(this).edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).apply()
+        startLivenessWatchdog(resolvedRingId)
         // START_REDELIVER_INTENT ensures Android restarts with the original alarm intent & ringId.
         return START_REDELIVER_INTENT
     }
@@ -400,6 +456,189 @@ class AlarmForegroundService : Service() {
         // Clear persisted floor on every watchdog exit (crash recovery, destroy, failed promote) so
         // no future ring can inherit an old floor key.
         RingFloorStore(prefs(this)).clear()
+        cancelLivenessWatchdog()
+    }
+
+    // ── Gate liveness watchdog ────────────────────────────────────────────────────────────────────
+    //
+    // The invariant: while the persisted ring flag is true a gate must be on screen. If the gate
+    // has been absent for > LIVENESS_THRESHOLD_MS we re-post the FSI notification (the sanctioned
+    // Android 10+ path that lets the system surface AlarmActivity from the background). A bare
+    // startActivity() is added as a best-effort second path; on many API 28- devices it succeeds.
+    //
+    // We also register a dynamic BroadcastReceiver for ACTION_SCREEN_ON / ACTION_USER_PRESENT /
+    // ACTION_SCREEN_OFF so screen-event transitions trigger an immediate check rather than waiting
+    // up to LIVENESS_TICK_MS.
+
+    private fun startLivenessWatchdog(ringId: String) {
+        if (livenessJob?.isActive == true) return
+        val ringStartedAt = SystemClock.elapsedRealtime()
+        registerScreenReceiver(ringId)
+        livenessJob = serviceScope.launch {
+            try {
+                var nextTickAt = SystemClock.elapsedRealtime() + LIVENESS_TICK_MS
+                while (isActive && ringId != persistedReleasedRingId(this@AlarmForegroundService)) {
+                    val now = SystemClock.elapsedRealtime()
+                    val waitMs = (nextTickAt - now).coerceAtLeast(0L)
+                    if (waitMs > 0L) delay(waitMs)
+                    if (!isActive || ringId == persistedReleasedRingId(this@AlarmForegroundService)) break
+
+                    val p = prefs(this@AlarmForegroundService)
+                    val isRinging = isPersistedRingActive(this@AlarmForegroundService)
+                    if (!isRinging) break
+
+                    val resumedAt = p.getLong(AlarmActivity.KEY_GATE_RESUMED_AT, 0L)
+                    val pausedAt = p.getLong(AlarmActivity.KEY_GATE_PAUSED_AT, 0L)
+                    var failedAttempts = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+                    val checkNow = SystemClock.elapsedRealtime()
+
+                    val needed = GateLivenessGuard.relaunchNeeded(
+                        isRinging = isRinging,
+                        resumedAt = resumedAt,
+                        pausedAt = pausedAt,
+                        now = checkNow,
+                        failedAttempts = failedAttempts,
+                        ringStartedAt = ringStartedAt,
+                    )
+
+                    if (needed) {
+                        failedAttempts++
+                        p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, failedAttempts).commit()
+                        performGateRelaunch(ringId, failedAttempts, reason = "liveness_watchdog")
+
+                        if (GateLivenessGuard.capReached(failedAttempts)) {
+                            MissedAlarmLog.recordRelaunchCapReached(this@AlarmForegroundService, ringId)
+                            Log.e(
+                                TAG,
+                                "Liveness cap (${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS}) reached for ringId=$ringId; stopping relaunch loop (audio & notification continue)."
+                            )
+                            break
+                        }
+                    } else if (failedAttempts > 0 && !GateLivenessGuard.capReached(failedAttempts)) {
+                        // Gate is currently resumed on screen for this ring — reset consecutive failure count.
+                        val minValidTs = (ringStartedAt - GateLivenessGuard.START_RACE_GRACE_MS).coerceAtLeast(1L)
+                        if (resumedAt >= minValidTs && (pausedAt < minValidTs || resumedAt >= pausedAt)) {
+                            p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).commit()
+                        }
+                    }
+
+                    val after = SystemClock.elapsedRealtime()
+                    nextTickAt += LIVENESS_TICK_MS
+                    if (nextTickAt <= after) nextTickAt = after + LIVENESS_TICK_MS
+                }
+            } finally {
+                unregisterScreenReceiver()
+            }
+        }
+    }
+
+    /**
+     * Enforces the gate liveness invariant using the sanctioned Android 10+ path FIRST:
+     *  1. Re-posts the ongoing foreground notification with a fresh fullScreenIntent PendingIntent.
+     *  2. Attempts bare `startActivity()` as a best-effort second path (succeeds on API <= 28 / some OEMs).
+     * Logs both outcomes explicitly so logcat reveals which mechanism fired.
+     */
+    private fun performGateRelaunch(ringId: String, attempt: Int, reason: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val canUseFsi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            nm?.canUseFullScreenIntent() ?: true
+        } else {
+            true
+        }
+        val fsiPosted = tryPostFsiNotification(RELAUNCH_REQUEST_CODE)
+        val bareActivityStarted = tryBareStartActivity()
+        Log.w(
+            TAG,
+            "Gate relaunch ($reason) ringId=$ringId attempt=$attempt/${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS} " +
+                "fsiPosted=$fsiPosted canUseFsi=$canUseFsi bareActivityStarted=$bareActivityStarted"
+        )
+    }
+
+    /** Re-posts the full-screen-intent notification — the sanctioned background path on API 29+. */
+    private fun tryPostFsiNotification(requestCode: Int = RELAUNCH_REQUEST_CODE): Boolean {
+        return try {
+            val builtNotification = buildNotification(requestCode = requestCode)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, builtNotification)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "FSI re-post failed", e)
+            false
+        }
+    }
+
+    /** Best-effort bare startActivity; silently blocked on API 29+ background, may succeed on 26-28. */
+    private fun tryBareStartActivity(): Boolean {
+        return try {
+            val intent = Intent(this, AlarmActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Log.d(TAG, "Bare startActivity blocked (expected on API 29+): ${e.message}")
+            false
+        }
+    }
+
+    private fun registerScreenReceiver(ringId: String) {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        // Screen turned on or keyguard dismissed — if gate is buried, act immediately.
+                        val p = prefs(this@AlarmForegroundService)
+                        val failed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+                        if (ringId != persistedReleasedRingId(this@AlarmForegroundService) &&
+                            isPersistedRingActive(this@AlarmForegroundService) &&
+                            !AlarmActivity.isForegroundActive &&
+                            !GateLivenessGuard.capReached(failed)
+                        ) {
+                            val nextFailed = failed + 1
+                            p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, nextFailed).commit()
+                            performGateRelaunch(ringId, nextFailed, reason = "screen_${intent.action}")
+                            if (GateLivenessGuard.capReached(nextFailed)) {
+                                MissedAlarmLog.recordRelaunchCapReached(this@AlarmForegroundService, ringId)
+                                cancelLivenessWatchdog()
+                            }
+                        }
+                    }
+                    else -> { /* ACTION_SCREEN_OFF: no action needed */ }
+                }
+            }
+        }
+        screenReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(receiver, filter)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not register screen receiver", e)
+            screenReceiver = null
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        val r = screenReceiver ?: return
+        screenReceiver = null
+        try { unregisterReceiver(r) } catch (_: Exception) {}
+    }
+
+    private fun cancelLivenessWatchdog() {
+        livenessJob?.cancel()
+        livenessJob = null
+        unregisterScreenReceiver()
     }
 
     private fun createNotificationChannel() {
@@ -419,13 +658,13 @@ class AlarmForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(requestCode: Int = 2002): Notification {
         val fullScreenIntent = Intent(this, AlarmActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val fullScreenPendingIntent = PendingIntent.getActivity(
             this,
-            2002,
+            requestCode,
             fullScreenIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -434,6 +673,7 @@ class AlarmForegroundService : Service() {
             .setContentTitle("Morro Alarm")
             .setContentText("Alarm is active")
             .setSmallIcon(R.drawable.ic_morro_notification)
+            .setWhen(System.currentTimeMillis())
             .setContentIntent(fullScreenPendingIntent)
             .setFullScreenIntent(fullScreenPendingIntent, true)
             .setCategory(NotificationCompat.CATEGORY_ALARM)

@@ -169,13 +169,30 @@ class SudokuUiTest {
     }
 
     @Test
+    fun `medium mode 6x6 generates 2x3 boxes with 10 to 12 blanks and solvable completion`() {
+        val puzzle = SudokuGenerator.generate(seed = 42L, mode = SudokuMode.MEDIUM)
+        assertEquals(6, puzzle.grid.size)
+        assertEquals(2, puzzle.grid.boxRows)
+        assertEquals(3, puzzle.grid.boxCols)
+        val emptyCells = puzzle.grid.emptyCells()
+        assertTrue("Expected 10..12 empties, got ${emptyCells.size}", emptyCells.size in 10..12)
+
+        var working = puzzle.grid
+        for ((r, c) in emptyCells) {
+            working = working.set(r, c, puzzle.solution[r, c])
+        }
+        assertTrue(SudokuGrid.isSolved(working))
+        assertTrue(computeConflicts(puzzle, working).isEmpty())
+    }
+
+    @Test
     fun `hard mode 9x9 generates with correct dimensions and deducible holes`() {
         val puzzle = SudokuGenerator.generate(seed = 42L, mode = SudokuMode.HARD)
         assertEquals(9, puzzle.grid.size)
         assertEquals(3, puzzle.grid.boxRows)
         assertEquals(3, puzzle.grid.boxCols)
         val emptyCells = puzzle.grid.emptyCells()
-        assertTrue(emptyCells.size in 10..12)
+        assertTrue(emptyCells.size in 14..18)
     }
 
     @Test

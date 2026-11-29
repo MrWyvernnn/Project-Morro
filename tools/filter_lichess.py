@@ -30,16 +30,30 @@ import io
 import os
 import sys
 
-OUTPUT_MATE_IN_1 = os.path.join("app", "src", "main", "assets", "puzzles", "mate_in_1.csv.gz")
-OUTPUT_MATE_IN_2 = os.path.join("app", "src", "main", "assets", "puzzles", "mate_in_2.csv.gz")
+PUZZLES_DIR = os.path.join("app", "src", "main", "assets", "puzzles")
+OUTPUT_MATE_IN_1 = os.path.join(PUZZLES_DIR, "mate_in_1.csv.gz")
+OUTPUT_MATE_IN_2 = os.path.join(PUZZLES_DIR, "mate_in_2.csv.gz")
+OUTPUT_WIN_MATERIAL = os.path.join(PUZZLES_DIR, "win_material.csv.gz")
+OUTPUT_BACK_RANK = os.path.join(PUZZLES_DIR, "back_rank.csv.gz")
+OUTPUT_PROMOTION = os.path.join(PUZZLES_DIR, "promotion.csv.gz")
+OUTPUT_SMOTHERED = os.path.join(PUZZLES_DIR, "smothered.csv.gz")
 
-TARGET_M1_COUNT = 1200
-M1_MIN_RATING = 1100
-M1_MAX_RATING = 1600
+TARGET_M1_COUNT = 600
+M1_MIN_RATING = 1400
+M1_MAX_RATING = 1900
 
-TARGET_M2_COUNT = 800
-M2_MIN_RATING = 1300
-M2_MAX_RATING = 1800
+TARGET_M2_COUNT = 400
+M2_MIN_RATING = 1600
+M2_MAX_RATING = 2100
+
+FAMILY_SPECS = [
+    ("mate_in_1", OUTPUT_MATE_IN_1, ("mateIn1",), M1_MIN_RATING, M1_MAX_RATING, TARGET_M1_COUNT),
+    ("mate_in_2", OUTPUT_MATE_IN_2, ("mateIn2",), M2_MIN_RATING, M2_MAX_RATING, TARGET_M2_COUNT),
+    ("win_material", OUTPUT_WIN_MATERIAL, ("winMaterial", "fork", "pin", "skewer", "hangingPiece", "discoveredAttack"), 1300, 1800, 400),
+    ("back_rank", OUTPUT_BACK_RANK, ("backRankMate",), 1200, 1700, 400),
+    ("promotion", OUTPUT_PROMOTION, ("promotion",), 1300, 1800, 400),
+    ("smothered", OUTPUT_SMOTHERED, ("smotheredMate",), 1400, 2000, 300),
+]
 
 FIELDS = ["PuzzleId", "FEN", "Moves", "Rating", "Themes"]
 
@@ -416,7 +430,55 @@ def write_gz(path, rows):
     return len(raw_bytes), os.path.getsize(path)
 
 
-def collect_verified(sources, target_theme, min_rating, max_rating, limit, verifier):
+def verify_legal_line(row):
+    board = Board.from_fen(row["FEN"])
+    if board is None:
+        return False
+    tokens = row["Moves"].split()
+    if len(tokens) not in (2, 4):
+        return False
+    cur = board
+    for tok in tokens:
+        mv = parse_uci(tok)
+        if mv is None or mv not in cur.legal_moves():
+            return False
+        cur = cur.apply_move(mv)
+    return True
+
+
+def verify_mate_final(row):
+    board = Board.from_fen(row["FEN"])
+    if board is None:
+        return False
+    tokens = row["Moves"].split()
+    if len(tokens) == 2:
+        return verify_mate_in_1(row)
+    if len(tokens) == 4:
+        return verify_mate_in_2(row)
+    return False
+
+
+def verify_promotion(row):
+    if not verify_legal_line(row):
+        return False
+    tokens = row["Moves"].split()
+    mv = parse_uci(tokens[-1])
+    return mv is not None and mv[2] is not None
+
+
+VERIFIER_BY_NAME = {
+    "mate_in_1": verify_mate_in_1,
+    "mate_in_2": verify_mate_in_2,
+    "win_material": verify_legal_line,
+    "back_rank": verify_mate_final,
+    "promotion": verify_promotion,
+    "smothered": verify_mate_final,
+}
+
+
+def collect_verified(sources, target_themes, min_rating, max_rating, limit, verifier):
+    if isinstance(target_themes, str):
+        target_themes = (target_themes,)
     kept = []
     seen_ids = set()
     rejected = 0
@@ -433,7 +495,8 @@ def collect_verified(sources, target_theme, min_rating, max_rating, limit, verif
                     rejected += 1
                     continue
                 themes = row.get("Themes", "").strip()
-                if target_theme not in themes.split():
+                theme_tokens = set(themes.split())
+                if not any(t in theme_tokens for t in target_themes):
                     continue
                 if not (min_rating <= rating <= max_rating):
                     continue
@@ -455,38 +518,20 @@ def collect_verified(sources, target_theme, min_rating, max_rating, limit, verif
 
 
 def main():
-    os.makedirs(os.path.dirname(OUTPUT_MATE_IN_1), exist_ok=True)
+    os.makedirs(PUZZLES_DIR, exist_ok=True)
     args = sys.argv[1:]
+    verify_bundled = (args == ["--verify-bundled"])
+    source = None if verify_bundled else (args[0] if args else "-")
 
-    if args == ["--verify-bundled"]:
-        m1_rows, m1_rejected = collect_verified(
-            [OUTPUT_MATE_IN_1], "mateIn1", M1_MIN_RATING, M1_MAX_RATING, TARGET_M1_COUNT, verify_mate_in_1
+    for name, out_path, theme_tags, min_r, max_r, limit in FAMILY_SPECS:
+        verifier = VERIFIER_BY_NAME[name]
+        src_list = [out_path] if verify_bundled else [source]
+        rows, rejected = collect_verified(src_list, theme_tags, min_r, max_r, limit, verifier)
+        uncomp, comp = write_gz(out_path, rows)
+        print(
+            f"{name} ({min_r}-{max_r}): verified={len(rows)}, rejected={rejected}, "
+            f"bytes={comp} (raw={uncomp})"
         )
-        m2_rows, m2_rejected = collect_verified(
-            [OUTPUT_MATE_IN_2], "mateIn2", M2_MIN_RATING, M2_MAX_RATING, TARGET_M2_COUNT, verify_mate_in_2
-        )
-    else:
-        source = args[0] if args else "-"
-        m1_rows, m1_rejected = collect_verified(
-            [source], "mateIn1", M1_MIN_RATING, M1_MAX_RATING, TARGET_M1_COUNT, verify_mate_in_1
-        )
-        m2_rows, m2_rejected = collect_verified(
-            [source], "mateIn2", M2_MIN_RATING, M2_MAX_RATING, TARGET_M2_COUNT, verify_mate_in_2
-        )
-
-    uncomp_m1, comp_m1 = write_gz(OUTPUT_MATE_IN_1, m1_rows)
-    print(
-        f"Standard (mateIn1, {M1_MIN_RATING}-{M1_MAX_RATING}): "
-        f"verified={len(m1_rows)}, rejected={m1_rejected}, "
-        f"bytes={comp_m1} (raw={uncomp_m1})"
-    )
-
-    uncomp_m2, comp_m2 = write_gz(OUTPUT_MATE_IN_2, m2_rows)
-    print(
-        f"Hard (mateIn2, {M2_MIN_RATING}-{M2_MAX_RATING}): "
-        f"verified={len(m2_rows)}, rejected={m2_rejected}, "
-        f"bytes={comp_m2} (raw={uncomp_m2})"
-    )
 
 
 if __name__ == "__main__":

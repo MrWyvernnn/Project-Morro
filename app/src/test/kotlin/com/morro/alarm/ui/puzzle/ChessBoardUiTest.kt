@@ -6,6 +6,7 @@ import com.morro.alarm.puzzle.chess.Color
 import com.morro.alarm.puzzle.chess.FenParser
 import com.morro.alarm.puzzle.chess.Piece
 import com.morro.alarm.puzzle.chess.PieceType
+import com.morro.alarm.puzzle.chess.PuzzleFamily
 import com.morro.alarm.puzzle.chess.Square
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -157,5 +158,76 @@ class ChessBoardUiTest {
             isFlipped = false
         )
         assertEquals(Square(file = 0, rank = 7), cornerTap)
+    }
+
+    @Test
+    fun hintSquareForAttempt_revealsOriginOnlyAfterThreeWrongAttempts() {
+        val moves = listOf("g8h8", "e1e8")
+        assertEquals(null, hintSquareForAttempt(moves, currentStepIndex = 1, wrongAttemptCount = 0))
+        assertEquals(null, hintSquareForAttempt(moves, currentStepIndex = 1, wrongAttemptCount = 2))
+        assertEquals(Square(file = 4, rank = 0), hintSquareForAttempt(moves, currentStepIndex = 1, wrongAttemptCount = 3))
+    }
+
+    @Test
+    fun isPuzzleMoveCorrect_enforcesPerFamilyRules() {
+        val board = FenParser.parse("6k1/4P3/8/8/8/8/8/4K3 w - - 0 1").getOrThrow()
+        // PROMOTION accepts any promotion piece to same destination square
+        assertTrue(
+            isPuzzleMoveCorrect(
+                family = PuzzleFamily.PROMOTION,
+                userMove = ChessMove.fromUci("e7e8n")!!,
+                expectedUci = "e7e8q",
+                afterMove = board.apply(ChessMove.fromUci("e7e8n")!!),
+                isCheckmate = false,
+                totalUserMoves = 1,
+                isFinalStep = true,
+            )
+        )
+        assertFalse(
+            isPuzzleMoveCorrect(
+                family = PuzzleFamily.PROMOTION,
+                userMove = ChessMove.fromUci("e1e2")!!,
+                expectedUci = "e7e8q",
+                afterMove = board.apply(ChessMove.fromUci("e1e2")!!),
+                isCheckmate = false,
+                totalUserMoves = 1,
+                isFinalStep = true,
+            )
+        )
+        // WIN_MATERIAL requires exact UCI match
+        assertTrue(
+            isPuzzleMoveCorrect(
+                family = PuzzleFamily.WIN_MATERIAL,
+                userMove = ChessMove.fromUci("e7e8q")!!,
+                expectedUci = "e7e8q",
+                afterMove = board.apply(ChessMove.fromUci("e7e8q")!!),
+                isCheckmate = false,
+                totalUserMoves = 1,
+                isFinalStep = true,
+            )
+        )
+        assertFalse(
+            isPuzzleMoveCorrect(
+                family = PuzzleFamily.WIN_MATERIAL,
+                userMove = ChessMove.fromUci("e7e8r")!!,
+                expectedUci = "e7e8q",
+                afterMove = board.apply(ChessMove.fromUci("e7e8r")!!),
+                isCheckmate = false,
+                totalUserMoves = 1,
+                isFinalStep = true,
+            )
+        )
+        // Mate family accepts any checkmating move
+        assertTrue(
+            isPuzzleMoveCorrect(
+                family = PuzzleFamily.BACK_RANK,
+                userMove = ChessMove.fromUci("e1d1")!!,
+                expectedUci = "e7e8q",
+                afterMove = board,
+                isCheckmate = true,
+                totalUserMoves = 1,
+                isFinalStep = true,
+            )
+        )
     }
 }
