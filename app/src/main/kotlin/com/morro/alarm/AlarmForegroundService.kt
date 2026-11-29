@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -19,6 +20,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,11 +40,27 @@ fun recoveryNeeded(isRinging: Boolean, ringAlreadyActive: Boolean): Boolean =
     isRinging && !ringAlreadyActive
 
 /**
+ * Pure decision helper preventing a redelivered intent or stale recovery broadcast from
+ * resurrecting the floor watchdog once the gate has been solved or the ring dismissed.
+ */
+fun shouldStartWatchdogForRing(
+    ringId: String,
+    releasedRingId: String?,
+    isRecovery: Boolean,
+    persistedRingActive: Boolean,
+): Boolean {
+    if (ringId.isBlank()) return false
+    if (ringId == releasedRingId) return false
+    if (isRecovery && !persistedRingActive) return false
+    return true
+}
+
+/**
  * AlarmForegroundService: Keeps the alarm process alive during ringing.
  *
  * - Runs with `android:stopWithTask="false"` and returns `START_REDELIVER_INTENT`.
- * - Persists `isAlarmRinging`, `alarmId`, and `ringFloorVolume` synchronously via `commit()`.
- * - Guards `STREAM_ALARM` with a monotonic 500ms floor watchdog (never raises above user floor).
+ * - Persists `isAlarmRinging`, immutable `ringId`, and ring-keyed floor synchronously via `commit()`.
+ * - Guards `STREAM_ALARM` with a monotonic 500ms floor watchdog (never raises above ring-start floor).
  * - Schedules an idempotent recovery alarm on [onTaskRemoved] if swiped from Recents.
  *
  * Honest reliability limit: this survives a swipe from Recents. It does NOT survive a Force Stop
@@ -57,33 +75,43 @@ class AlarmForegroundService : Service() {
         const val TAG = "AlarmForegroundService"
         const val ACTION_STOP_FLOOR_WATCHDOG = "com.morro.alarm.ACTION_STOP_FLOOR_WATCHDOG"
         const val EXTRA_ALARM_ID = "com.morro.alarm.EXTRA_ALARM_ID"
+        const val EXTRA_IS_RECOVERY = "com.morro.alarm.EXTRA_IS_RECOVERY"
 
         private const val PREFS_NAME = "morro_prefs"
         private const val KEY_IS_ALARM_RINGING = "is_alarm_ringing"
-        private const val KEY_RING_ALARM_ID = "ring_alarm_id"
-        private const val KEY_RING_FLOOR_VOLUME = "ring_floor_volume"
-        private const val KEY_RING_FLOOR_ROUTE = "ring_floor_route"
+        private const val KEY_RING_ID = "ring_session_id"
+        private const val KEY_WATCHDOG_RELEASED_RING_ID = "watchdog_released_ring_id"
         private const val POLL_INTERVAL_MS = 500L
 
         @Volatile
-        private var watchdogReleasedForCurrentRing = false
+        private var releasedRingIdInProcess: String? = null
+
+        private fun prefs(context: Context): SharedPreferences =
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         fun isPersistedRingActive(context: Context): Boolean =
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_IS_ALARM_RINGING, false)
+            prefs(context).getBoolean(KEY_IS_ALARM_RINGING, false)
 
-        fun persistedRingAlarmId(context: Context): Long =
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getLong(KEY_RING_ALARM_ID, 0L)
+        fun persistedRingId(context: Context): String? =
+            prefs(context).getString(KEY_RING_ID, null)?.takeIf { it.isNotBlank() }
+
+        fun persistedReleasedRingId(context: Context): String? =
+            releasedRingIdInProcess ?: prefs(context).getString(KEY_WATCHDOG_RELEASED_RING_ID, null)
 
         /**
-         * Signals that the wake-up gate has been solved so the volume floor watchdog stops polling
-         * immediately and never writes afterwards. (Active ring state remains until dismissed/snoozed.)
+         * Marks the current ring's gate as solved so the volume floor watchdog stops polling
+         * immediately and cannot be resurrected by a redelivered intent or stale swipe recovery
+         * carrying the same [ringId].
          */
         fun stopFloorWatchdog(context: Context) {
-            watchdogReleasedForCurrentRing = true
+            val activeId = persistedRingId(context)
+            if (activeId != null) {
+                releasedRingIdInProcess = activeId
+                prefs(context).edit()
+                    .putString(KEY_WATCHDOG_RELEASED_RING_ID, activeId)
+                    .commit()
+            }
+            RingFloorStore(prefs(context)).clear()
             try {
                 context.startService(
                     Intent(context, AlarmForegroundService::class.java).apply {
@@ -96,20 +124,24 @@ class AlarmForegroundService : Service() {
 
         /**
          * Clears persisted ring state synchronously (`commit()`), cancels any pending swipe-recovery
-         * trigger, and stops the volume watchdog. Called ONLY on legitimate dismiss or snooze.
+         * trigger, and permanently retires the ring's floor watchdog. Called ONLY on legitimate
+         * dismiss or snooze.
          */
         fun markRingDismissedOrSnoozed(context: Context) {
-            watchdogReleasedForCurrentRing = true
+            val activeId = persistedRingId(context)
+            if (activeId != null) {
+                releasedRingIdInProcess = activeId
+            }
             AlarmScheduler.cancelRecoveryAlarm(context)
             try {
-                context.applicationContext
-                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
+                val editor = prefs(context).edit()
                     .putBoolean(KEY_IS_ALARM_RINGING, false)
-                    .remove(KEY_RING_ALARM_ID)
-                    .remove(KEY_RING_FLOOR_VOLUME)
-                    .remove(KEY_RING_FLOOR_ROUTE)
-                    .commit()
+                    .remove(KEY_RING_ID)
+                if (activeId != null) {
+                    editor.putString(KEY_WATCHDOG_RELEASED_RING_ID, activeId)
+                }
+                editor.commit()
+                RingFloorStore(prefs(context)).clear()
             } catch (_: Exception) {
             }
             try {
@@ -130,6 +162,9 @@ class AlarmForegroundService : Service() {
     private var watchdogJob: Job? = null
     private var audioManager: AudioManager? = null
     private var deviceCallback: AudioDeviceCallback? = null
+
+    @Volatile
+    private var activeRingId: String? = null
 
     @Volatile
     private var ringFloorVolume: Int = -1
@@ -180,23 +215,36 @@ class AlarmForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val incomingAlarmId = intent?.getLongExtra(EXTRA_ALARM_ID, 0L) ?: 0L
-        val effectiveAlarmId = if (incomingAlarmId != 0L) {
-            incomingAlarmId
-        } else {
-            persistedRingAlarmId(this).takeIf { it != 0L } ?: System.currentTimeMillis()
+        val isRecovery = intent?.getBooleanExtra(EXTRA_IS_RECOVERY, false) == true
+        val incomingRingId = intent?.getStringExtra(EXTRA_ALARM_ID)?.takeIf { it.isNotBlank() }
+        val resolvedRingId = when {
+            incomingRingId != null -> incomingRingId
+            isRecovery -> persistedRingId(this).orEmpty()
+            else -> UUID.randomUUID().toString()
         }
 
+        if (!shouldStartWatchdogForRing(
+                ringId = resolvedRingId,
+                releasedRingId = persistedReleasedRingId(this),
+                isRecovery = isRecovery,
+                persistedRingActive = isPersistedRingActive(this),
+            )
+        ) {
+            Log.d(TAG, "Refusing to resurrect watchdog for retired/dismissed ringId=$resolvedRingId")
+            cancelFloorWatchdog()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        activeRingId = resolvedRingId
         // Commit synchronously: a swipe-from-Recents can terminate the process immediately after.
-        applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        prefs(this).edit()
             .putBoolean(KEY_IS_ALARM_RINGING, true)
-            .putLong(KEY_RING_ALARM_ID, effectiveAlarmId)
+            .putString(KEY_RING_ID, resolvedRingId)
             .commit()
 
-        watchdogReleasedForCurrentRing = false
-        startFloorWatchdogIfNeeded()
-        // START_REDELIVER_INTENT ensures Android restarts with the original alarm intent & extras.
+        startFloorWatchdogIfNeeded(resolvedRingId)
+        // START_REDELIVER_INTENT ensures Android restarts with the original alarm intent & ringId.
         return START_REDELIVER_INTENT
     }
 
@@ -204,16 +252,22 @@ class AlarmForegroundService : Service() {
      * Triggered when the user swipes Morro from Recents.
      *
      * Honest limit: this survives a Recents swipe (arming a 1s recovery trigger on requestCode 1007
-     * when `isAlarmRinging` is still true). It does NOT survive Force Stop from Settings, which
-     * cancels all alarms; MainActivity's launch-time re-arm recovers after Force Stop.
+     * when `isAlarmRinging` is still true and the ring is not already live on screen). It does NOT
+     * survive Force Stop from Settings, which cancels all alarms; MainActivity's launch-time re-arm
+     * recovers after Force Stop.
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         val ringing = isPersistedRingActive(this)
-        if (recoveryNeeded(isRinging = ringing, ringAlreadyActive = false)) {
-            val alarmId = persistedRingAlarmId(this).takeIf { it != 0L } ?: System.currentTimeMillis()
-            val scheduled = AlarmScheduler.scheduleRecoveryAlarm(this, delayMs = 1_000L, alarmId = alarmId)
-            Log.w(TAG, "Task removed mid-ring (alarmId=$alarmId); recovery scheduled=$scheduled")
+        val ringAlreadyActive =
+            (watchdogJob?.isActive == true) && AlarmActivity.isForegroundActive && AlarmSoundPlayer.isPlaying()
+        val ringId = persistedRingId(this)
+        if (ringId != null &&
+            ringId != persistedReleasedRingId(this) &&
+            recoveryNeeded(isRinging = ringing, ringAlreadyActive = ringAlreadyActive)
+        ) {
+            val scheduled = AlarmScheduler.scheduleRecoveryAlarm(this, delayMs = 1_000L, ringId = ringId)
+            Log.w(TAG, "Task removed mid-ring (ringId=$ringId); recovery scheduled=$scheduled")
         }
     }
 
@@ -240,23 +294,34 @@ class AlarmForegroundService : Service() {
      * and route signature checks re-sample the active route's current volume as the new conservative
      * floor rather than forcing a loud speaker level onto a headset.
      */
-    private fun startFloorWatchdogIfNeeded() {
-        if (watchdogJob?.isActive == true || watchdogReleasedForCurrentRing) return
+    private fun startFloorWatchdogIfNeeded(ringId: String) {
+        if (watchdogJob?.isActive == true) return
         val am = audioManager ?: return
 
-        captureOrRestoreFloor(am)
-        registerRouteCallback(am)
+        val store = RingFloorStore(prefs(this))
+        val currentRoute = AlarmVolumeGuard.outputRouteSignature(am)
+        val current = am.getStreamVolume(AudioManager.STREAM_ALARM)
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+
+        ringFloorVolume = store.captureOrRestore(
+            ringId = ringId,
+            currentVolume = current,
+            maxVolume = max,
+            currentRoute = currentRoute,
+        )
+        lastRouteSignature = currentRoute
+        registerRouteCallback(am, ringId)
 
         watchdogJob = serviceScope.launch {
             try {
                 var nextTickAt = SystemClock.elapsedRealtime() + POLL_INTERVAL_MS
-                while (isActive && !watchdogReleasedForCurrentRing) {
+                while (isActive && ringId != persistedReleasedRingId(this@AlarmForegroundService)) {
                     val now = SystemClock.elapsedRealtime()
                     val waitMs = (nextTickAt - now).coerceAtLeast(0L)
                     if (waitMs > 0L) delay(waitMs)
-                    if (!isActive || watchdogReleasedForCurrentRing) break
+                    if (!isActive || ringId == persistedReleasedRingId(this@AlarmForegroundService)) break
 
-                    enforceFloorOnTick(am)
+                    enforceFloorOnTick(am, ringId)
 
                     val after = SystemClock.elapsedRealtime()
                     nextTickAt += POLL_INTERVAL_MS
@@ -268,48 +333,22 @@ class AlarmForegroundService : Service() {
         }
     }
 
-    private fun captureOrRestoreFloor(am: AudioManager) {
-        val currentRoute = AlarmVolumeGuard.outputRouteSignature(am)
-        val current = am.getStreamVolume(AudioManager.STREAM_ALARM)
-        val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-        val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val persistedFloor = prefs.getInt(KEY_RING_FLOOR_VOLUME, -1)
-        val persistedRoute = prefs.getString(KEY_RING_FLOOR_ROUTE, null)
-
-        val chosenFloor = if (persistedFloor >= 0 && persistedRoute == currentRoute) {
-            persistedFloor.coerceIn(0, max)
-        } else {
-            current.coerceIn(0, max)
-        }
-
-        ringFloorVolume = chosenFloor
-        lastRouteSignature = currentRoute
-        prefs.edit()
-            .putInt(KEY_RING_FLOOR_VOLUME, chosenFloor)
-            .putString(KEY_RING_FLOOR_ROUTE, currentRoute)
-            .commit()
-    }
-
-    private fun handleRouteChanged(am: AudioManager) {
+    private fun handleRouteChanged(am: AudioManager, ringId: String) {
         val newRoute = AlarmVolumeGuard.outputRouteSignature(am)
         val current = am.getStreamVolume(AudioManager.STREAM_ALARM)
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
         val safeFloor = current.coerceIn(0, max)
         ringFloorVolume = safeFloor
         lastRouteSignature = newRoute
-        applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_RING_FLOOR_VOLUME, safeFloor)
-            .putString(KEY_RING_FLOOR_ROUTE, newRoute)
-            .commit()
+        RingFloorStore(prefs(this)).save(ringId, safeFloor, newRoute)
         Log.d(TAG, "Audio route changed; re-sampled conservative alarm floor=$safeFloor/$max")
     }
 
-    private fun enforceFloorOnTick(am: AudioManager) {
-        if (watchdogReleasedForCurrentRing) return
+    private fun enforceFloorOnTick(am: AudioManager, ringId: String) {
+        if (ringId == persistedReleasedRingId(this)) return
         val currentRoute = AlarmVolumeGuard.outputRouteSignature(am)
         if (currentRoute != lastRouteSignature) {
-            handleRouteChanged(am)
+            handleRouteChanged(am, ringId)
             return
         }
         val current = am.getStreamVolume(AudioManager.STREAM_ALARM)
@@ -324,18 +363,18 @@ class AlarmForegroundService : Service() {
         }
     }
 
-    private fun registerRouteCallback(am: AudioManager) {
+    private fun registerRouteCallback(am: AudioManager, ringId: String) {
         if (deviceCallback != null) return
         val callback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-                if (addedDevices.any { it.isSink } && !watchdogReleasedForCurrentRing) {
-                    handleRouteChanged(am)
+                if (addedDevices.any { it.isSink } && ringId != persistedReleasedRingId(this@AlarmForegroundService)) {
+                    handleRouteChanged(am, ringId)
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                if (removedDevices.any { it.isSink } && !watchdogReleasedForCurrentRing) {
-                    handleRouteChanged(am)
+                if (removedDevices.any { it.isSink } && ringId != persistedReleasedRingId(this@AlarmForegroundService)) {
+                    handleRouteChanged(am, ringId)
                 }
             }
         }
@@ -357,6 +396,10 @@ class AlarmForegroundService : Service() {
         watchdogJob = null
         unregisterRouteCallback()
         ringFloorVolume = -1
+        activeRingId = null
+        // Clear persisted floor on every watchdog exit (crash recovery, destroy, failed promote) so
+        // no future ring can inherit an old floor key.
+        RingFloorStore(prefs(this)).clear()
     }
 
     private fun createNotificationChannel() {
@@ -366,7 +409,9 @@ class AlarmForegroundService : Service() {
                 "Alarm Service",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                setBypassDnd(true)
+                // Intentionally omit setBypassDnd(true): Android ignores it without
+                // ACCESS_NOTIFICATION_POLICY (which Morro never requests). Alarm playback carries
+                // its own DND exemption via AudioAttributes.USAGE_ALARM (STREAM_ALARM); see WakeUpCheck.
                 description = "Keeps the alarm alive during ringing"
             }
             val nm = getSystemService(NotificationManager::class.java)

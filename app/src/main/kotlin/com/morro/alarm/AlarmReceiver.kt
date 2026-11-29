@@ -38,10 +38,20 @@ class AlarmReceiver : BroadcastReceiver() {
         val isWakeUpRering = intent.getBooleanExtra(WakeUpCheck.EXTRA_RERING, false)
 
         if (isRecovery) {
+            val recoveryRingId = intent.getStringExtra(AlarmScheduler.EXTRA_RECOVERY_ALARM_ID)
+            val persistedRingId = AlarmForegroundService.persistedRingId(context)
+            val releasedRingId = AlarmForegroundService.persistedReleasedRingId(context)
             val isRinging = AlarmForegroundService.isPersistedRingActive(context)
             val alreadyActive = AlarmSoundPlayer.isPlaying() && AlarmActivity.isForegroundActive
-            if (!recoveryNeeded(isRinging = isRinging, ringAlreadyActive = alreadyActive)) {
-                Log.d(TAG, "Swipe recovery ignored (isRinging=$isRinging, alreadyActive=$alreadyActive)")
+            val validForCurrentRing =
+                !recoveryRingId.isNullOrBlank() &&
+                    recoveryRingId == persistedRingId &&
+                    recoveryRingId != releasedRingId
+            if (!validForCurrentRing || !recoveryNeeded(isRinging = isRinging, ringAlreadyActive = alreadyActive)) {
+                Log.d(
+                    TAG,
+                    "Swipe recovery ignored (valid=$validForCurrentRing, isRinging=$isRinging, alreadyActive=$alreadyActive)"
+                )
                 return
             }
         }
@@ -49,7 +59,11 @@ class AlarmReceiver : BroadcastReceiver() {
         // Health log first: the expected trigger is still in prefs at this instant, and the
         // dismissal path re-arms tomorrow's alarm later in the same ring, which would overwrite it.
         // Debug test rings, wake-up re-rings, and swipe recoveries never touch MissedAlarmLog.
-        var resolvedAlarmId = intent.getLongExtra(AlarmScheduler.EXTRA_RECOVERY_ALARM_ID, 0L)
+        var ringSessionId = if (isRecovery) {
+            intent.getStringExtra(AlarmScheduler.EXTRA_RECOVERY_ALARM_ID)
+        } else {
+            null
+        }
         if (!isRecovery && intent.action != ACTION_TEST_ALARM && !isWakeUpRering) {
             // A catch-up delivery carries the occurrence it is standing in for, and that is more
             // trustworthy than the stored trigger: if the pending alarm was cancelled or replaced in
@@ -62,9 +76,6 @@ class AlarmReceiver : BroadcastReceiver() {
                 AlarmScheduler.getNextAlarmTime(context)
             }
             val now = System.currentTimeMillis()
-            if (resolvedAlarmId == 0L) {
-                resolvedAlarmId = expected ?: now
-            }
 
             // One occurrence rings once. The locked-boot catch-up exists because a due alarm can be
             // sitting undelivered; if that delivery then arrives too, both paths must agree that
@@ -79,10 +90,10 @@ class AlarmReceiver : BroadcastReceiver() {
             if (expected != null && lateFireFor(expected, now) != null) {
                 MissedAlarmLog.recordLateFire(context, expected, now, volumeRatio)
             }
+            ringSessionId = "ring_${expected ?: now}_${java.util.UUID.randomUUID()}"
         }
-        if (resolvedAlarmId == 0L) {
-            resolvedAlarmId = AlarmForegroundService.persistedRingAlarmId(context).takeIf { it != 0L }
-                ?: System.currentTimeMillis()
+        if (ringSessionId.isNullOrBlank()) {
+            ringSessionId = "ring_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}"
         }
 
         // Acquire PARTIAL_WAKE_LOCK immediately so the CPU stays alive while we
@@ -112,7 +123,8 @@ class AlarmReceiver : BroadcastReceiver() {
             try {
                 Log.d(TAG, "Starting AlarmForegroundService")
                 val serviceIntent = Intent(context, AlarmForegroundService::class.java).apply {
-                    putExtra(AlarmForegroundService.EXTRA_ALARM_ID, resolvedAlarmId)
+                    putExtra(AlarmForegroundService.EXTRA_ALARM_ID, ringSessionId)
+                    putExtra(AlarmForegroundService.EXTRA_IS_RECOVERY, isRecovery)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(serviceIntent)

@@ -283,11 +283,11 @@ object AlarmScheduler {
     fun scheduleRecoveryAlarm(
         context: Context,
         delayMs: Long = 1_000L,
-        alarmId: Long = System.currentTimeMillis()
+        ringId: String
     ): Boolean {
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = ACTION_RECOVER_RING
-            putExtra(EXTRA_RECOVERY_ALARM_ID, alarmId)
+            putExtra(EXTRA_RECOVERY_ALARM_ID, ringId)
         }
         return armAlarmClock(
             context = context,
