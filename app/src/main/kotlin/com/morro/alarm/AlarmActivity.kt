@@ -748,6 +748,10 @@ class AlarmActivity : ComponentActivity() {
             .putLong(KEY_GATE_PAUSED_AT, 0L)
             .commit()
 
+        if (isGateUnsolvedAndRinging() && AlarmForegroundService.isPersistedRingActive(this)) {
+            AlarmForegroundService.notifyGateResumed(this)
+        }
+
         // A permission dialog or a pulled-down shade pauses and resumes this activity. Restarting
         // the player from the top made the ringtone jump back to its first note every time, so the
         // tone is only (re)started when nothing is playing.

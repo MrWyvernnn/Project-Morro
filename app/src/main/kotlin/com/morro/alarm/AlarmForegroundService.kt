@@ -31,6 +31,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Pure decision helper for swipe-from-Recents ring recovery.
@@ -77,6 +79,7 @@ class AlarmForegroundService : Service() {
         const val TAG = "AlarmForegroundService"
         const val ACTION_STOP_FLOOR_WATCHDOG = "com.morro.alarm.ACTION_STOP_FLOOR_WATCHDOG"
         const val ACTION_RELAUNCH_GATE = "com.morro.alarm.ACTION_RELAUNCH_GATE"
+        const val ACTION_GATE_RESUMED = "com.morro.alarm.ACTION_GATE_RESUMED"
         const val EXTRA_ALARM_ID = "com.morro.alarm.EXTRA_ALARM_ID"
         const val EXTRA_IS_RECOVERY = "com.morro.alarm.EXTRA_IS_RECOVERY"
 
@@ -121,6 +124,7 @@ class AlarmForegroundService : Service() {
                     .commit()
             }
             RingFloorStore(prefs(context)).clear()
+            RingStartStore(prefs(context)).clear()
             try {
                 context.startService(
                     Intent(context, AlarmForegroundService::class.java).apply {
@@ -150,6 +154,24 @@ class AlarmForegroundService : Service() {
         }
 
         /**
+         * Notifies the foreground service that [AlarmActivity.onResume] ran while the ring is
+         * still active, resetting any failure count (even at cap) and re-arming gate liveness.
+         */
+        fun notifyGateResumed(context: Context) {
+            if (!isPersistedRingActive(context)) return
+            val activeId = persistedRingId(context) ?: return
+            if (activeId == persistedReleasedRingId(context)) return
+            try {
+                context.startService(
+                    Intent(context, AlarmForegroundService::class.java).apply {
+                        action = ACTION_GATE_RESUMED
+                    }
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
          * Clears persisted ring state synchronously (`commit()`), cancels any pending swipe-recovery
          * trigger, and permanently retires the ring's floor watchdog. Called ONLY on legitimate
          * dismiss or snooze.
@@ -172,6 +194,7 @@ class AlarmForegroundService : Service() {
                 }
                 editor.commit()
                 RingFloorStore(prefs(context)).clear()
+                RingStartStore(prefs(context)).clear()
             } catch (_: Exception) {
             }
             try {
@@ -189,6 +212,7 @@ class AlarmForegroundService : Service() {
     private var notification: Notification? = null
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val relaunchMutex = Mutex()
     private var watchdogJob: Job? = null
     private var livenessJob: Job? = null          // gate liveness watchdog
     private var screenReceiver: BroadcastReceiver? = null  // ACTION_SCREEN_ON / _OFF / USER_PRESENT
@@ -217,22 +241,41 @@ class AlarmForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (intent?.action == ACTION_RELAUNCH_GATE) {
+        if (intent?.action == ACTION_GATE_RESUMED) {
             val activeId = activeRingId ?: persistedRingId(this)
             if (activeId != null &&
                 activeId != persistedReleasedRingId(this) &&
                 isPersistedRingActive(this)
             ) {
                 val p = prefs(this)
-                val failed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
-                if (!GateLivenessGuard.capReached(failed)) {
-                    val nextFailed = failed + 1
-                    p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, nextFailed).commit()
-                    performGateRelaunch(activeId, nextFailed, reason = "onUserLeaveHint")
-                    if (GateLivenessGuard.capReached(nextFailed)) {
-                        MissedAlarmLog.recordRelaunchCapReached(this, activeId)
-                        cancelLivenessWatchdog()
-                    }
+                val resumedAt = p.getLong(AlarmActivity.KEY_GATE_RESUMED_AT, 0L)
+                val pausedAt = p.getLong(AlarmActivity.KEY_GATE_PAUSED_AT, 0L)
+                val ringStartedAt = RingStartStore(p).captureOrRestore(activeId, SystemClock.elapsedRealtime())
+                val prevFailed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+                if (GateLivenessGuard.shouldResetFailureCount(
+                        isRinging = true,
+                        resumedAt = resumedAt,
+                        pausedAt = pausedAt,
+                        ringStartedAt = ringStartedAt,
+                        failedAttempts = prevFailed,
+                    )
+                ) {
+                    p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).commit()
+                    Log.i(TAG, "Gate recovered for ringId=$activeId; reset failure counter from $prevFailed to 0")
+                }
+                startLivenessWatchdog(activeId)
+            }
+            return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_RELAUNCH_GATE) {
+            val activeId = activeRingId ?: persistedRingId(this)
+            if (activeId != null &&
+                activeId != persistedReleasedRingId(this) &&
+                isPersistedRingActive(this)
+            ) {
+                serviceScope.launch {
+                    triggerRelaunchFromEvent(activeId, reason = "onUserLeaveHint")
                 }
             }
             return START_NOT_STICKY
@@ -263,16 +306,21 @@ class AlarmForegroundService : Service() {
         }
 
         if (!promoted) {
-            cancelFloorWatchdog()
-            stopSelf()
+            if (activeRingId == null) {
+                cancelFloorWatchdog()
+            }
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
+
+        val previousPersistedId = persistedRingId(this)
+        val wasPersistedActive = isPersistedRingActive(this)
 
         val isRecovery = intent?.getBooleanExtra(EXTRA_IS_RECOVERY, false) == true
         val incomingRingId = intent?.getStringExtra(EXTRA_ALARM_ID)?.takeIf { it.isNotBlank() }
         val resolvedRingId = when {
             incomingRingId != null -> incomingRingId
-            isRecovery -> persistedRingId(this).orEmpty()
+            isRecovery -> previousPersistedId.orEmpty()
             else -> UUID.randomUUID().toString()
         }
 
@@ -280,25 +328,42 @@ class AlarmForegroundService : Service() {
                 ringId = resolvedRingId,
                 releasedRingId = persistedReleasedRingId(this),
                 isRecovery = isRecovery,
-                persistedRingActive = isPersistedRingActive(this),
+                persistedRingActive = wasPersistedActive,
             )
         ) {
-            Log.d(TAG, "Refusing to resurrect watchdog for retired/dismissed ringId=$resolvedRingId")
-            cancelFloorWatchdog()
-            stopSelf()
+            if (GateLivenessGuard.shouldTeardownOnRefusal(
+                    refusedRingId = resolvedRingId,
+                    currentActiveRingId = activeRingId,
+                    persistedRingActive = wasPersistedActive,
+                    currentPersistedRingId = previousPersistedId,
+                    releasedRingId = persistedReleasedRingId(this),
+                )
+            ) {
+                Log.d(TAG, "Refusing retired/dismissed ringId=$resolvedRingId; tearing down watchdogs")
+                cancelFloorWatchdog()
+                stopSelfResult(startId)
+            } else {
+                Log.w(
+                    TAG,
+                    "Ignoring stale refusal for retired ringId=$resolvedRingId while activeRingId=$activeRingId is ringing"
+                )
+            }
             return START_NOT_STICKY
         }
 
+        val isSameRingContinuation = (resolvedRingId == previousPersistedId)
         activeRingId = resolvedRingId
-        // Commit synchronously: a swipe-from-Recents can terminate the process immediately after.
-        prefs(this).edit()
+        // Commit synchronously: a swipe-from-Recents or service restart can happen immediately after.
+        val editor = prefs(this).edit()
             .putBoolean(KEY_IS_ALARM_RINGING, true)
             .putString(KEY_RING_ID, resolvedRingId)
-            .commit()
+        if (!isSameRingContinuation) {
+            editor.putInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+        }
+        editor.commit()
 
+        RingStartStore(prefs(this)).captureOrRestore(resolvedRingId, SystemClock.elapsedRealtime())
         startFloorWatchdogIfNeeded(resolvedRingId)
-        // Reset the consecutive-failure counter for every legitimately new ring.
-        prefs(this).edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).apply()
         startLivenessWatchdog(resolvedRingId)
         // START_REDELIVER_INTENT ensures Android restarts with the original alarm intent & ringId.
         return START_REDELIVER_INTENT
@@ -456,6 +521,7 @@ class AlarmForegroundService : Service() {
         // Clear persisted floor on every watchdog exit (crash recovery, destroy, failed promote) so
         // no future ring can inherit an old floor key.
         RingFloorStore(prefs(this)).clear()
+        RingStartStore(prefs(this)).clear()
         cancelLivenessWatchdog()
     }
 
@@ -466,13 +532,22 @@ class AlarmForegroundService : Service() {
     // Android 10+ path that lets the system surface AlarmActivity from the background). A bare
     // startActivity() is added as a best-effort second path; on many API 28- devices it succeeds.
     //
-    // We also register a dynamic BroadcastReceiver for ACTION_SCREEN_ON / ACTION_USER_PRESENT /
-    // ACTION_SCREEN_OFF so screen-event transitions trigger an immediate check rather than waiting
-    // up to LIVENESS_TICK_MS.
+    // Only an advancing KEY_GATE_RESUMED_AT heartbeat counts as relaunch success. Failure counts
+    // reset to 0 on verified recovery (including at cap) and re-arm the defense.
+
+    private fun canUseFullScreenIntentCompat(): Boolean {
+        val nm = getSystemService(NotificationManager::class.java)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            nm?.canUseFullScreenIntent() ?: true
+        } else {
+            true
+        }
+    }
 
     private fun startLivenessWatchdog(ringId: String) {
         if (livenessJob?.isActive == true) return
-        val ringStartedAt = SystemClock.elapsedRealtime()
+        val p = prefs(this)
+        val ringStartedAt = RingStartStore(p).captureOrRestore(ringId, SystemClock.elapsedRealtime())
         registerScreenReceiver(ringId)
         livenessJob = serviceScope.launch {
             try {
@@ -483,15 +558,28 @@ class AlarmForegroundService : Service() {
                     if (waitMs > 0L) delay(waitMs)
                     if (!isActive || ringId == persistedReleasedRingId(this@AlarmForegroundService)) break
 
-                    val p = prefs(this@AlarmForegroundService)
                     val isRinging = isPersistedRingActive(this@AlarmForegroundService)
                     if (!isRinging) break
 
                     val resumedAt = p.getLong(AlarmActivity.KEY_GATE_RESUMED_AT, 0L)
                     val pausedAt = p.getLong(AlarmActivity.KEY_GATE_PAUSED_AT, 0L)
                     var failedAttempts = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
-                    val checkNow = SystemClock.elapsedRealtime()
 
+                    // Reset unconditionally when the gate has verifiably resumed for this ring
+                    // (including if the loop was previously at cap and later recovered).
+                    if (GateLivenessGuard.shouldResetFailureCount(
+                            isRinging = isRinging,
+                            resumedAt = resumedAt,
+                            pausedAt = pausedAt,
+                            ringStartedAt = ringStartedAt,
+                            failedAttempts = failedAttempts,
+                        )
+                    ) {
+                        p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).commit()
+                        failedAttempts = 0
+                    }
+
+                    val checkNow = SystemClock.elapsedRealtime()
                     val needed = GateLivenessGuard.relaunchNeeded(
                         isRinging = isRinging,
                         resumedAt = resumedAt,
@@ -502,23 +590,21 @@ class AlarmForegroundService : Service() {
                     )
 
                     if (needed) {
-                        failedAttempts++
-                        p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, failedAttempts).commit()
-                        performGateRelaunch(ringId, failedAttempts, reason = "liveness_watchdog")
-
-                        if (GateLivenessGuard.capReached(failedAttempts)) {
-                            MissedAlarmLog.recordRelaunchCapReached(this@AlarmForegroundService, ringId)
-                            Log.e(
-                                TAG,
-                                "Liveness cap (${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS}) reached for ringId=$ringId; stopping relaunch loop (audio & notification continue)."
-                            )
+                        val succeeded = performGateRelaunch(ringId, reason = "liveness_watchdog")
+                        val updatedFailed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+                        if (!succeeded && (!canUseFullScreenIntentCompat() || GateLivenessGuard.capReached(updatedFailed))) {
+                            if (GateLivenessGuard.capReached(updatedFailed)) {
+                                Log.e(
+                                    TAG,
+                                    "Liveness cap (${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS}) reached for ringId=$ringId; pausing loop until gate resumes (audio & notification continue)."
+                                )
+                            } else {
+                                Log.e(
+                                    TAG,
+                                    "Full-screen intent permission revoked for ringId=$ringId; pausing inert relaunch loop (audio & notification continue)."
+                                )
+                            }
                             break
-                        }
-                    } else if (failedAttempts > 0 && !GateLivenessGuard.capReached(failedAttempts)) {
-                        // Gate is currently resumed on screen for this ring — reset consecutive failure count.
-                        val minValidTs = (ringStartedAt - GateLivenessGuard.START_RACE_GRACE_MS).coerceAtLeast(1L)
-                        if (resumedAt >= minValidTs && (pausedAt < minValidTs || resumedAt >= pausedAt)) {
-                            p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, 0).commit()
                         }
                     }
 
@@ -532,26 +618,79 @@ class AlarmForegroundService : Service() {
         }
     }
 
-    /**
-     * Enforces the gate liveness invariant using the sanctioned Android 10+ path FIRST:
-     *  1. Re-posts the ongoing foreground notification with a fresh fullScreenIntent PendingIntent.
-     *  2. Attempts bare `startActivity()` as a best-effort second path (succeeds on API <= 28 / some OEMs).
-     * Logs both outcomes explicitly so logcat reveals which mechanism fired.
-     */
-    private fun performGateRelaunch(ringId: String, attempt: Int, reason: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        val canUseFsi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            nm?.canUseFullScreenIntent() ?: true
-        } else {
-            true
+    private suspend fun triggerRelaunchFromEvent(ringId: String, reason: String) {
+        if (ringId == persistedReleasedRingId(this) || !isPersistedRingActive(this)) return
+        val p = prefs(this)
+        if (GateLivenessGuard.capReached(p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0))) return
+        val succeeded = performGateRelaunch(ringId, reason = reason)
+        if (!succeeded && (!canUseFullScreenIntentCompat() || GateLivenessGuard.capReached(p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)))) {
+            cancelLivenessWatchdog()
         }
-        val fsiPosted = tryPostFsiNotification(RELAUNCH_REQUEST_CODE)
-        val bareActivityStarted = tryBareStartActivity()
-        Log.w(
-            TAG,
-            "Gate relaunch ($reason) ringId=$ringId attempt=$attempt/${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS} " +
-                "fsiPosted=$fsiPosted canUseFsi=$canUseFsi bareActivityStarted=$bareActivityStarted"
-        )
+    }
+
+    /**
+     * Enforces the gate liveness invariant using the sanctioned Android 10+ path FIRST and
+     * verifies the outcome solely from [AlarmActivity.KEY_GATE_RESUMED_AT] advancing after one
+     * liveness tick:
+     *  - Confirmed resume -> resets failure count to 0 and returns `true`.
+     *  - Unchanged heartbeat -> increments failure count (unless `!canUseFsi`, which is recorded
+     *    directly to [MissedAlarmLog] rather than silently counted as inert attempts) and returns `false`.
+     */
+    private suspend fun performGateRelaunch(ringId: String, reason: String): Boolean {
+        return relaunchMutex.withLock {
+            if (ringId == persistedReleasedRingId(this) || !isPersistedRingActive(this)) {
+                return@withLock true
+            }
+            val p = prefs(this)
+            val prevFailed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
+            if (GateLivenessGuard.capReached(prevFailed)) {
+                return@withLock false
+            }
+
+            val canUseFsi = canUseFullScreenIntentCompat()
+            if (!canUseFsi) {
+                MissedAlarmLog.recordFsiRevoked(this, ringId)
+            }
+
+            val resumedAtBefore = p.getLong(AlarmActivity.KEY_GATE_RESUMED_AT, 0L)
+            val fsiPosted = tryPostFsiNotification(RELAUNCH_REQUEST_CODE)
+            val bareActivityStarted = tryBareStartActivity()
+
+            // Wait one liveness tick before judging whether AlarmActivity actually resumed.
+            delay(LIVENESS_TICK_MS)
+
+            if (ringId == persistedReleasedRingId(this) || !isPersistedRingActive(this)) {
+                return@withLock true
+            }
+
+            val resumedAtAfter = p.getLong(AlarmActivity.KEY_GATE_RESUMED_AT, 0L)
+            val succeeded = GateLivenessGuard.didRelaunchSucceed(resumedAtBefore, resumedAtAfter)
+
+            if (canUseFsi || succeeded) {
+                val nextFailed = GateLivenessGuard.nextFailureCount(prevFailed, succeeded)
+                p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, nextFailed).commit()
+                if (!succeeded && GateLivenessGuard.capReached(nextFailed)) {
+                    MissedAlarmLog.recordRelaunchCapReached(this, ringId)
+                }
+                Log.w(
+                    TAG,
+                    "Gate relaunch ($reason) ringId=$ringId succeeded=$succeeded " +
+                        "resumedBefore=$resumedAtBefore resumedAfter=$resumedAtAfter " +
+                        "failedCount=$nextFailed/${GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS} " +
+                        "fsiPosted=$fsiPosted canUseFsi=$canUseFsi bareActivityStarted=$bareActivityStarted"
+                )
+            } else {
+                Log.e(
+                    TAG,
+                    "Gate relaunch ($reason) ringId=$ringId succeeded=false canUseFsi=false " +
+                        "(recorded to MissedAlarmLog; not counting inert attempts) " +
+                        "resumedBefore=$resumedAtBefore resumedAfter=$resumedAtAfter " +
+                        "fsiPosted=$fsiPosted bareActivityStarted=$bareActivityStarted"
+                )
+            }
+
+            succeeded
+        }
     }
 
     /** Re-posts the full-screen-intent notification — the sanctioned background path on API 29+. */
@@ -587,26 +726,28 @@ class AlarmForegroundService : Service() {
         if (screenReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                when (intent?.action) {
+                val action = intent?.action ?: return
+                val p = prefs(this@AlarmForegroundService)
+                val activeAndNotCapped =
+                    ringId != persistedReleasedRingId(this@AlarmForegroundService) &&
+                        isPersistedRingActive(this@AlarmForegroundService) &&
+                        !GateLivenessGuard.capReached(p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0))
+                if (!activeAndNotCapped) return
+
+                when (action) {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                        // Screen turned on or keyguard dismissed — if gate is buried, act immediately.
-                        val p = prefs(this@AlarmForegroundService)
-                        val failed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
-                        if (ringId != persistedReleasedRingId(this@AlarmForegroundService) &&
-                            isPersistedRingActive(this@AlarmForegroundService) &&
-                            !AlarmActivity.isForegroundActive &&
-                            !GateLivenessGuard.capReached(failed)
-                        ) {
-                            val nextFailed = failed + 1
-                            p.edit().putInt(KEY_RELAUNCH_FAILED_COUNT, nextFailed).commit()
-                            performGateRelaunch(ringId, nextFailed, reason = "screen_${intent.action}")
-                            if (GateLivenessGuard.capReached(nextFailed)) {
-                                MissedAlarmLog.recordRelaunchCapReached(this@AlarmForegroundService, ringId)
-                                cancelLivenessWatchdog()
+                        if (!AlarmActivity.isForegroundActive) {
+                            serviceScope.launch {
+                                triggerRelaunchFromEvent(ringId, reason = "screen_$action")
                             }
                         }
                     }
-                    else -> { /* ACTION_SCREEN_OFF: no action needed */ }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        // Re-assert the gate immediately when the screen is locked during an active ring.
+                        serviceScope.launch {
+                            triggerRelaunchFromEvent(ringId, reason = "screen_ACTION_SCREEN_OFF")
+                        }
+                    }
                 }
             }
         }

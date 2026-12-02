@@ -1,9 +1,16 @@
 package com.morro.alarm
 
+import android.content.SharedPreferences
 import com.morro.alarm.GateLivenessGuard.LIVENESS_THRESHOLD_MS
 import com.morro.alarm.GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS
 import com.morro.alarm.GateLivenessGuard.capReached
+import com.morro.alarm.GateLivenessGuard.didRelaunchSucceed
+import com.morro.alarm.GateLivenessGuard.nextFailureCount
 import com.morro.alarm.GateLivenessGuard.relaunchNeeded
+import com.morro.alarm.GateLivenessGuard.resolveRingStartedAt
+import com.morro.alarm.GateLivenessGuard.shouldResetFailureCount
+import com.morro.alarm.GateLivenessGuard.shouldTeardownOnRefusal
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -186,5 +193,179 @@ class GateLivenessGuardTest {
         assertFalse(capReached(MAX_RELAUNCH_ATTEMPTS - 1))
         assertTrue(capReached(MAX_RELAUNCH_ATTEMPTS))
         assertTrue(capReached(MAX_RELAUNCH_ATTEMPTS + 3))
+    }
+
+    // ── Relaunch outcome verification (resumedAt heartbeat) ──────────────
+
+    @Test
+    fun `relaunch outcome verification succeeds only when resumedAt advances`() {
+        assertTrue(didRelaunchSucceed(resumedAtBefore = 0L, resumedAtAfter = 1200L))
+        assertTrue(didRelaunchSucceed(resumedAtBefore = 5000L, resumedAtAfter = 6250L))
+        assertFalse(didRelaunchSucceed(resumedAtBefore = 5000L, resumedAtAfter = 5000L))
+        assertFalse(didRelaunchSucceed(resumedAtBefore = 5000L, resumedAtAfter = 0L))
+        assertFalse(didRelaunchSucceed(resumedAtBefore = 0L, resumedAtAfter = 0L))
+    }
+
+    @Test
+    fun `five successful relaunches never trip the cap`() {
+        var failures = 0
+        var resumedAt = 1000L
+        repeat(10) { cycle ->
+            val before = resumedAt
+            val after = before + 1500L + cycle
+            val ok = didRelaunchSucceed(resumedAtBefore = before, resumedAtAfter = after)
+            assertTrue(ok)
+            failures = nextFailureCount(failures, ok)
+            resumedAt = after
+            assertEquals(0, failures)
+            assertFalse(capReached(failures))
+        }
+    }
+
+    @Test
+    fun `five failed relaunches trip cap and later verified resume resets to 0 and re-arms`() {
+        val ringStart = 10_000L
+        var failures = 0
+        val preResumedAt = 10_500L
+
+        // Bury 5 times where resumedAt never advances -> cap is tripped.
+        repeat(MAX_RELAUNCH_ATTEMPTS) {
+            val ok = didRelaunchSucceed(resumedAtBefore = preResumedAt, resumedAtAfter = preResumedAt)
+            assertFalse(ok)
+            failures = nextFailureCount(failures, ok)
+        }
+        assertEquals(MAX_RELAUNCH_ATTEMPTS, failures)
+        assertTrue(capReached(failures))
+        assertFalse(
+            relaunchNeeded(
+                isRinging = true,
+                resumedAt = preResumedAt,
+                pausedAt = 11_000L,
+                now = 15_000L,
+                failedAttempts = failures,
+                ringStartedAt = ringStart,
+            )
+        )
+
+        // Later, user taps notification / resumes gate: resumedAt advances & clears pausedAt.
+        val recoveredAt = 20_000L
+        assertTrue(
+            shouldResetFailureCount(
+                isRinging = true,
+                resumedAt = recoveredAt,
+                pausedAt = 0L,
+                ringStartedAt = ringStart,
+                failedAttempts = failures,
+            )
+        )
+        failures = 0
+        assertFalse(capReached(failures))
+
+        // Gate is buried AGAIN later -> defense is re-armed and triggers relaunch!
+        val secondPauseAt = 25_000L
+        assertTrue(
+            relaunchNeeded(
+                isRinging = true,
+                resumedAt = recoveredAt,
+                pausedAt = secondPauseAt,
+                now = secondPauseAt + LIVENESS_THRESHOLD_MS,
+                failedAttempts = failures,
+                ringStartedAt = ringStart,
+            )
+        )
+    }
+
+    // ── Stale refusal isolation ────────────────────────────────────────────
+
+    @Test
+    fun `refusal for retired ring A while ring B is active leaves B watchdogs and floor intact`() {
+        assertFalse(
+            shouldTeardownOnRefusal(
+                refusedRingId = "ring-A",
+                currentActiveRingId = "ring-B",
+                persistedRingActive = true,
+                currentPersistedRingId = "ring-B",
+                releasedRingId = "ring-A",
+            )
+        )
+        // Even if in-process activeRingId is null across restart while persisted ring-B is active:
+        assertFalse(
+            shouldTeardownOnRefusal(
+                refusedRingId = "ring-A",
+                currentActiveRingId = null,
+                persistedRingActive = true,
+                currentPersistedRingId = "ring-B",
+                releasedRingId = "ring-A",
+            )
+        )
+        // Teardown IS allowed when the refused ring itself is the only ring (or nothing active):
+        assertTrue(
+            shouldTeardownOnRefusal(
+                refusedRingId = "ring-A",
+                currentActiveRingId = "ring-A",
+                persistedRingActive = false,
+                currentPersistedRingId = "ring-A",
+                releasedRingId = "ring-A",
+            )
+        )
+    }
+
+    // ── RingStartStore persistence across restart ──────────────────────────
+
+    @Test
+    fun `ring start time survives simulated service restart for same ringId`() {
+        val prefs = InMemoryPrefs()
+        val store1 = RingStartStore(prefs)
+        val initialStart = store1.captureOrRestore(ringId = "ring-1", nowElapsedMs = 10_000L)
+        assertEquals(10_000L, initialStart)
+
+        // Simulated service restart / redelivered intent at t=50_000ms for SAME ringId:
+        val store2 = RingStartStore(prefs)
+        val restoredStart = store2.captureOrRestore(ringId = "ring-1", nowElapsedMs = 50_000L)
+        assertEquals("Restart must preserve original ring start time", 10_000L, restoredStart)
+
+        // Pure resolver also ignores stale persisted start when a brand-new ring-2 starts:
+        assertEquals(
+            80_000L,
+            resolveRingStartedAt(
+                ringId = "ring-2",
+                persistedRingId = "ring-1",
+                persistedStartedAt = 10_000L,
+                nowElapsedMs = 80_000L,
+            )
+        )
+        val newRingStart = store2.captureOrRestore(ringId = "ring-2", nowElapsedMs = 80_000L)
+        assertEquals(80_000L, newRingStart)
+    }
+
+    private class InMemoryPrefs : SharedPreferences {
+        private val data = mutableMapOf<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = data
+        override fun getString(k: String?, d: String?): String? = data[k] as? String ?: d
+        override fun getStringSet(k: String?, d: MutableSet<String>?): MutableSet<String>? = d
+        override fun getInt(k: String?, d: Int): Int = data[k] as? Int ?: d
+        override fun getLong(k: String?, d: Long): Long = data[k] as? Long ?: d
+        override fun getFloat(k: String?, d: Float): Float = data[k] as? Float ?: d
+        override fun getBoolean(k: String?, d: Boolean): Boolean = data[k] as? Boolean ?: d
+        override fun contains(k: String?): Boolean = data.containsKey(k)
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = mutableMapOf<String, Any?>()
+            private val removed = mutableSetOf<String>()
+            override fun putString(k: String?, v: String?) = apply { if (k != null) pending[k] = v }
+            override fun putStringSet(k: String?, v: MutableSet<String>?) = apply { if (k != null) pending[k] = v }
+            override fun putInt(k: String?, v: Int) = apply { if (k != null) pending[k] = v }
+            override fun putLong(k: String?, v: Long) = apply { if (k != null) pending[k] = v }
+            override fun putFloat(k: String?, v: Float) = apply { if (k != null) pending[k] = v }
+            override fun putBoolean(k: String?, v: Boolean) = apply { if (k != null) pending[k] = v }
+            override fun remove(k: String?) = apply { if (k != null) removed.add(k) }
+            override fun clear() = apply { data.clear(); pending.clear() }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                removed.forEach { data.remove(it) }
+                data.putAll(pending)
+            }
+        }
+        override fun registerOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) {}
     }
 }

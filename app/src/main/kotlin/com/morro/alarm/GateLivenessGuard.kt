@@ -1,7 +1,9 @@
 package com.morro.alarm
 
+import android.content.SharedPreferences
+
 /**
- * Pure decision helpers for the gate liveness invariant.
+ * Pure decision helpers and ring-scoped start-time persistence for the gate liveness invariant.
  *
  * THE INVARIANT:
  *   While the persisted ring flag is true, a gate must be on screen.
@@ -9,28 +11,46 @@ package com.morro.alarm
  *   (or since ring start if the gate never surfaced), the foreground service must
  *   re-post the FSI notification to put one there.
  *
- * All helpers here are pure functions — no Android imports, no Context, no side-effects.
+ * Accounting contract:
+ *  - Only [didRelaunchSucceed] (`resumedAtAfter > resumedAtBefore && resumedAtAfter > 0`) counts
+ *    as relaunch success; calling `notify()` or `startActivity()` without exception does not.
+ *  - [nextFailureCount] increments only on confirmed failure and resets to 0 on verified success.
+ *  - [shouldResetFailureCount] resets the counter whenever the gate verifiably resumes for the
+ *    current ring — including after hitting [MAX_RELAUNCH_ATTEMPTS], so recovery re-arms defense.
+ *  - [RingStartStore] persists `ringStartedAt` keyed by `ringId` so service restarts do not slide
+ *    [START_RACE_GRACE_MS] forward.
  */
 object GateLivenessGuard {
 
     /** If the gate has been absent this long (ms) while ringing, relaunch it. */
     const val LIVENESS_THRESHOLD_MS = 1200L
 
-    /** Maximum consecutive relaunch attempts before the loop stops. */
+    /** Maximum consecutive failed relaunch attempts before the loop stops. */
     const val MAX_RELAUNCH_ATTEMPTS = 5
 
     /** Tolerance (ms) for activity `onResume` racing slightly ahead of service `onStartCommand`. */
     const val START_RACE_GRACE_MS = 1000L
 
     /**
+     * Returns `true` when [resumedAt] belongs to this ring and is not superseded by a later pause.
+     */
+    fun isGateResumedForRing(
+        resumedAt: Long,
+        pausedAt: Long,
+        ringStartedAt: Long = 0L,
+    ): Boolean {
+        val minValidTimestamp = if (ringStartedAt > 0L) {
+            (ringStartedAt - START_RACE_GRACE_MS).coerceAtLeast(1L)
+        } else {
+            0L
+        }
+        val effectiveResumedAt = if (resumedAt >= minValidTimestamp) resumedAt else 0L
+        val effectivePausedAt = if (pausedAt >= minValidTimestamp) pausedAt else 0L
+        return effectiveResumedAt > 0L && (effectivePausedAt <= 0L || effectiveResumedAt >= effectivePausedAt)
+    }
+
+    /**
      * Returns `true` when the FSI relaunch invariant is violated and needs enforcement.
-     *
-     * @param isRinging       Whether the persisted ring flag is set.
-     * @param resumedAt       elapsedRealtime ms of the last [AlarmActivity.onResume], 0 if never.
-     * @param pausedAt        elapsedRealtime ms of the last [AlarmActivity.onPause], 0 if cleared on resume.
-     * @param now             Current elapsedRealtime ms (monotonic).
-     * @param failedAttempts  Consecutive failed relaunch attempts so far.
-     * @param ringStartedAt   elapsedRealtime ms when this ring began (0 if not supplied by caller/test).
      */
     fun relaunchNeeded(
         isRinging: Boolean,
@@ -51,13 +71,10 @@ object GateLivenessGuard {
         val effectiveResumedAt = if (resumedAt >= minValidTimestamp) resumedAt else 0L
         val effectivePausedAt = if (pausedAt >= minValidTimestamp) pausedAt else 0L
 
-        // Gate is currently on screen: resumed for this ring and not subsequently paused.
         if (effectiveResumedAt > 0L && (effectivePausedAt <= 0L || effectiveResumedAt >= effectivePausedAt)) {
             return false
         }
 
-        // Measure absence from the pause timestamp if available, otherwise from ring start
-        // (covers a ring whose activity failed to surface initially, e.g. blocked BAL).
         val absentSince = when {
             effectivePausedAt > 0L -> effectivePausedAt
             ringStartedAt > 0L -> ringStartedAt
@@ -68,9 +85,116 @@ object GateLivenessGuard {
     }
 
     /**
+     * Verifies a relaunch attempt using only the gate activity's own `onResume` heartbeat.
+     *
+     * Calling `nm.notify()` or `startActivity()` without throwing proves nothing on Android 10+
+     * (where background launches drop silently and revoked FSI degrades to heads-up). Only an
+     * advancing `KEY_GATE_RESUMED_AT` timestamp confirms the gate actually came on screen.
+     */
+    fun didRelaunchSucceed(resumedAtBefore: Long, resumedAtAfter: Long): Boolean =
+        resumedAtAfter > 0L && resumedAtAfter > resumedAtBefore
+
+    /**
+     * Returns updated failure count: 0 on verified success, `previousFailures + 1` on confirmed
+     * failure. Successful relaunches never consume [MAX_RELAUNCH_ATTEMPTS].
+     */
+    fun nextFailureCount(previousFailures: Int, succeeded: Boolean): Int =
+        if (succeeded) 0 else (previousFailures.coerceAtLeast(0) + 1)
+
+    /**
+     * True when the failure counter should be cleared back to 0 because the gate verifiably
+     * resumed for the current ring — **including when [failedAttempts] had reached the cap**.
+     * A recovered gate must re-arm the liveness defense.
+     */
+    fun shouldResetFailureCount(
+        isRinging: Boolean,
+        resumedAt: Long,
+        pausedAt: Long,
+        ringStartedAt: Long,
+        failedAttempts: Int,
+    ): Boolean {
+        if (!isRinging || failedAttempts <= 0) return false
+        return isGateResumedForRing(resumedAt, pausedAt, ringStartedAt)
+    }
+
+    /**
      * Returns `true` if the consecutive failed-attempt cap has been reached and the
-     * relaunch loop must stop (audio and notification continue; loop itself is cancelled).
+     * relaunch loop must pause until the gate is next resumed.
      */
     fun capReached(failedAttempts: Int): Boolean =
         failedAttempts >= MAX_RELAUNCH_ATTEMPTS
+
+    /**
+     * Resolves when [ringId] started without sliding forward across service restarts/redeliveries.
+     */
+    fun resolveRingStartedAt(
+        ringId: String,
+        persistedRingId: String?,
+        persistedStartedAt: Long,
+        nowElapsedMs: Long,
+    ): Long {
+        val sameRing = ringId.isNotBlank() && ringId == persistedRingId
+        return if (sameRing && persistedStartedAt > 0L) persistedStartedAt else nowElapsedMs
+    }
+
+    /**
+     * Guards the `onStartCommand` stale-refusal path so refusing an old/retired ring (`ring-A`)
+     * NEVER tears down watchdogs or `RingFloorStore` when a different active ring (`ring-B`)
+     * is currently running.
+     */
+    fun shouldTeardownOnRefusal(
+        refusedRingId: String,
+        currentActiveRingId: String?,
+        persistedRingActive: Boolean,
+        currentPersistedRingId: String?,
+        releasedRingId: String?,
+    ): Boolean {
+        if (!currentActiveRingId.isNullOrBlank() && currentActiveRingId != refusedRingId) {
+            return false
+        }
+        if (persistedRingActive &&
+            !currentPersistedRingId.isNullOrBlank() &&
+            currentPersistedRingId != refusedRingId &&
+            currentPersistedRingId != releasedRingId
+        ) {
+            return false
+        }
+        return true
+    }
+}
+
+/**
+ * Synchronous (`commit()`) persistence for when the current ring started (`elapsedRealtime`),
+ * keyed by `ringId` so a service restart or redelivered intent preserves the original start time.
+ */
+internal class RingStartStore(private val prefs: SharedPreferences) {
+    companion object {
+        const val KEY_RING_START_RING_ID = "liveness_ring_start_ring_id"
+        const val KEY_RING_START_AT = "liveness_ring_start_at_ms"
+    }
+
+    fun captureOrRestore(ringId: String, nowElapsedMs: Long): Long {
+        val persistedId = prefs.getString(KEY_RING_START_RING_ID, null)
+        val persistedAt = prefs.getLong(KEY_RING_START_AT, 0L)
+        val resolved = GateLivenessGuard.resolveRingStartedAt(
+            ringId = ringId,
+            persistedRingId = persistedId,
+            persistedStartedAt = persistedAt,
+            nowElapsedMs = nowElapsedMs,
+        )
+        if (persistedId != ringId || persistedAt <= 0L) {
+            prefs.edit()
+                .putString(KEY_RING_START_RING_ID, ringId)
+                .putLong(KEY_RING_START_AT, resolved)
+                .commit()
+        }
+        return resolved
+    }
+
+    fun clear() {
+        prefs.edit()
+            .remove(KEY_RING_START_RING_ID)
+            .remove(KEY_RING_START_AT)
+            .commit()
+    }
 }

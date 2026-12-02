@@ -1,13 +1,16 @@
 package com.morro.alarm
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.graphics.Color as AndroidColor
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -253,6 +256,11 @@ fun MainAlarmScreen(context: Context) {
     var alarmVolumeSnapshot by remember {
         mutableStateOf(AlarmVolumeGuard.readAlarmVolume(context))
     }
+    var showFsiCard by remember {
+        val canUseFsi = canUseFullScreenIntentCompat(context)
+        if (canUseFsi) MissedAlarmLog.clearFsiRevoked(context)
+        mutableStateOf(MissedAlarmLog.shouldShowFsiCard(context, canUseFsi))
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -260,6 +268,9 @@ fun MainAlarmScreen(context: Context) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 prefsUpdateTrigger++
                 alarmVolumeSnapshot = AlarmVolumeGuard.readAlarmVolume(context)
+                val canUseFsi = canUseFullScreenIntentCompat(context)
+                if (canUseFsi) MissedAlarmLog.clearFsiRevoked(context)
+                showFsiCard = MissedAlarmLog.shouldShowFsiCard(context, canUseFsi)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -538,6 +549,18 @@ fun MainAlarmScreen(context: Context) {
             }
 
             Spacer(modifier = Modifier.weight(1f))
+
+            // ── Full-screen-intent revoked warning ────────────────────────────
+            if (showFsiCard) {
+                FsiPermissionCard(
+                    onOpenSettings = { openFsiPermissionSettings(context) },
+                    onDismiss = {
+                        showFsiCard = false
+                        MissedAlarmLog.dismissFsiRevoked(context)
+                    }
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             // ── A ring that did not happen ────────────────────────────────────
             missedRing?.let { event ->
@@ -955,6 +978,89 @@ private fun MissedRingCard(
                     .padding(horizontal = 16.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun FsiPermissionCard(
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = morroColors()
+    MorroCard {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = "Full-screen alarms are turned off",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss",
+                        tint = colors.textTertiary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "Android won't return the puzzle screen if you lock or leave your phone while ringing.",
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = colors.textTertiary
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Text(
+                text = "Allow full-screen alarms",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.honey,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .morroHairline(radius = 24.dp, color = colors.borderStrong)
+                    .clickable(onClick = onOpenSettings)
+                    .heightIn(min = 48.dp)
+                    .wrapContentHeight(Alignment.CenterVertically)
+                    .padding(horizontal = 16.dp)
+            )
+        }
+    }
+}
+
+private fun canUseFullScreenIntentCompat(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    return nm?.canUseFullScreenIntent() ?: true
+}
+
+private fun openFsiPermissionSettings(context: Context) {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
+            )
+            return
+        } catch (_: Exception) {
+        }
+    }
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
+        )
+    } catch (_: Exception) {
     }
 }
 

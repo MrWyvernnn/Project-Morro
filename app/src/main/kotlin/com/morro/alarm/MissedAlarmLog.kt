@@ -164,6 +164,9 @@ object MissedAlarmLog {
     private const val KEY_DISMISSED_EXPECTED = "alarm_log_dismissed_expected"
     private const val KEY_RELAUNCH_CAP_RING_ID = "alarm_relaunch_cap_ring_id"
     private const val KEY_RELAUNCH_CAP_AT = "alarm_relaunch_cap_at"
+    private const val KEY_FSI_REVOKED_RING_ID = "alarm_fsi_revoked_ring_id"
+    private const val KEY_FSI_REVOKED_AT = "alarm_fsi_revoked_at"
+    private const val KEY_FSI_REVOKED_DISMISSED_AT = "alarm_fsi_revoked_dismissed_at"
 
     /**
      * The occurrence that most recently rang, as its expected instant.
@@ -282,6 +285,53 @@ object MissedAlarmLog {
         val at = p.getLong(KEY_RELAUNCH_CAP_AT, 0L)
         return ringId to at
     }
+
+    /**
+     * Records locally that a gate relaunch ran while full-screen-intent permission was revoked
+     * (`NotificationManager.canUseFullScreenIntent() == false` on Android 14+), leaving the
+     * system to demote the alarm relaunch to a heads-up notification.
+     */
+    fun recordFsiRevoked(
+        context: Context,
+        ringId: String,
+        atMillis: Long = System.currentTimeMillis(),
+    ) {
+        prefs(context).edit()
+            .putString(KEY_FSI_REVOKED_RING_ID, ringId)
+            .putLong(KEY_FSI_REVOKED_AT, atMillis)
+            .commit()
+        Log.e(
+            TAG,
+            "Recorded revoked full-screen-intent permission during ringId=$ringId on ${Build.MANUFACTURER} ${Build.MODEL}"
+        )
+    }
+
+    /** Clears recorded FSI-revoked state once full-screen-intent permission is restored. */
+    fun clearFsiRevoked(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_FSI_REVOKED_RING_ID)
+            .remove(KEY_FSI_REVOKED_AT)
+            .remove(KEY_FSI_REVOKED_DISMISSED_AT)
+            .apply()
+    }
+
+    /** Dismisses the current FSI warning card until another ring observes it revoked. */
+    fun dismissFsiRevoked(context: Context, atMillis: Long = System.currentTimeMillis()) {
+        val p = prefs(context)
+        val recordedAt = p.getLong(KEY_FSI_REVOKED_AT, 0L)
+        p.edit().putLong(KEY_FSI_REVOKED_DISMISSED_AT, maxOf(atMillis, recordedAt)).apply()
+    }
+
+    /** True when the dashboard should surface the plain FSI-revoked warning card. */
+    fun shouldShowFsiCard(context: Context, canUseFsi: Boolean): Boolean {
+        val p = prefs(context)
+        val recordedAt = p.getLong(KEY_FSI_REVOKED_AT, 0L)
+        val dismissedAt = p.getLong(KEY_FSI_REVOKED_DISMISSED_AT, 0L)
+        return isFsiWarningVisible(canUseFsi = canUseFsi, recordedAt = recordedAt, dismissedAt = dismissedAt)
+    }
+
+    /** Timestamp of the most recent FSI-revoked detection during a ring, or 0 if none. */
+    fun lastFsiRevokedAt(context: Context): Long = prefs(context).getLong(KEY_FSI_REVOKED_AT, 0L)
 
     fun recordLateFire(
         context: Context,
@@ -491,6 +541,9 @@ object MissedAlarmLog {
         editor.remove(KEY_LAST_FIRED_VOLUME_RATIO)
         editor.remove(KEY_RELAUNCH_CAP_RING_ID)
         editor.remove(KEY_RELAUNCH_CAP_AT)
+        editor.remove(KEY_FSI_REVOKED_RING_ID)
+        editor.remove(KEY_FSI_REVOKED_AT)
+        editor.remove(KEY_FSI_REVOKED_DISMISSED_AT)
         editor.apply()
     }
 }
@@ -512,4 +565,21 @@ internal fun nextHead(head: Int, count: Int, capacity: Int): Int =
  */
 internal fun slotOrder(head: Int, count: Int, capacity: Int): List<Int> =
     (0 until count).map { offset -> Math.floorMod(head + offset, capacity) }
+
+/**
+ * Pure visibility predicate for the dashboard FSI permission card:
+ * - Visible whenever permission is granted=false and either a ring recorded FSI-revoked after the
+ *   last dismissal OR the user has not dismissed it yet.
+ * - Hidden once [canUseFsi] is true again (unless a post-revocation notice wasn't cleared yet,
+ *   though callers clear it on resume when granted).
+ */
+internal fun isFsiWarningVisible(
+    canUseFsi: Boolean,
+    recordedAt: Long,
+    dismissedAt: Long,
+): Boolean {
+    if (canUseFsi) return false
+    if (recordedAt > 0L && recordedAt > dismissedAt) return true
+    return dismissedAt <= 0L
+}
 

@@ -232,4 +232,18 @@ class MissedAlarmLogTest {
             assertEquals("write $index", reference, stored)
         }
     }
+
+    @Test
+    fun `FSI permission card visibility reacts to revocation, dismissal, and next ring`() {
+        // Granted: hidden
+        assertFalse(isFsiWarningVisible(canUseFsi = true, recordedAt = 0L, dismissedAt = 0L))
+        assertFalse(isFsiWarningVisible(canUseFsi = true, recordedAt = 1000L, dismissedAt = 0L))
+
+        // Revoked & never dismissed: visible
+        assertTrue(isFsiWarningVisible(canUseFsi = false, recordedAt = 0L, dismissedAt = 0L))
+
+        // Revoked & dismissed: hidden until next ring observes FSI revoked
+        assertFalse(isFsiWarningVisible(canUseFsi = false, recordedAt = 1000L, dismissedAt = 1000L))
+        assertTrue(isFsiWarningVisible(canUseFsi = false, recordedAt = 2000L, dismissedAt = 1000L))
+    }
 }
