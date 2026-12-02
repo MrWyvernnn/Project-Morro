@@ -245,15 +245,16 @@ class AlarmForegroundService : Service() {
     private var lastRouteSignature: String = ""
 
     private fun latchedFsiRevokedRingId(): String? =
-        prefs(this).getString(KEY_FSI_REVOKED_LATCH_RING_ID, null)?.takeIf { it.isNotBlank() }
+        FsiRevokedLatchStore(prefs(this)).latchedRingId()
 
     private fun latchFsiRevoked(ringId: String) {
-        MissedAlarmLog.recordFsiRevoked(this, ringId)
-        prefs(this).edit().putString(KEY_FSI_REVOKED_LATCH_RING_ID, ringId).commit()
+        FsiRevokedLatchStore(prefs(this)).latchIfFirst(ringId) {
+            MissedAlarmLog.recordFsiRevoked(this, ringId)
+        }
     }
 
     private fun clearFsiRevokedLatch() {
-        prefs(this).edit().remove(KEY_FSI_REVOKED_LATCH_RING_ID).commit()
+        FsiRevokedLatchStore(prefs(this)).clear()
     }
 
     override fun onCreate() {
@@ -584,11 +585,10 @@ class AlarmForegroundService : Service() {
         unregisterRouteCallback()
         ringFloorVolume = -1
         activeRingId = null
-        // Clear persisted floor on every watchdog exit (crash recovery, destroy, failed promote) so
-        // no future ring can inherit an old floor key.
-        RingFloorStore(prefs(this)).clear()
-        RingStartStore(prefs(this)).clear()
-        clearFsiRevokedLatch()
+        // RingFloorStore, RingStartStore, and FsiRevokedLatchStore are ring-keyed and cleared
+        // only when the ring is actually retired (stopFloorWatchdog / markRingDismissedOrSnoozed),
+        // so generic teardown + redelivery for the same ring preserves the original floor, start
+        // timestamp, and FSI-revoked latch.
         cancelLivenessWatchdog()
     }
 
@@ -696,14 +696,18 @@ class AlarmForegroundService : Service() {
                     )
 
                     if (needed) {
-                        val succeeded = performGateRelaunch(ringId, reason = "liveness_watchdog")
+                        val outcome = performGateRelaunch(ringId, reason = "liveness_watchdog")
                         val updatedFailed = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)
-                        val fsiSuppressed = GateLivenessGuard.isFsiRelaunchSuppressed(
-                            canUseFsi = canUseFullScreenIntentCompat(),
-                            latchedRevokedRingId = latchedFsiRevokedRingId(),
-                            ringId = ringId,
-                        )
-                        if (!succeeded && (fsiSuppressed || GateLivenessGuard.capReached(updatedFailed))) {
+                        val canUseFsi = canUseFullScreenIntentCompat()
+                        val latchedRingId = latchedFsiRevokedRingId()
+                        if (GateLivenessGuard.shouldTeardownAfterRelaunch(
+                                outcome = outcome,
+                                canUseFsi = canUseFsi,
+                                latchedRevokedRingId = latchedRingId,
+                                ringId = ringId,
+                                failedAttempts = updatedFailed,
+                            )
+                        ) {
                             if (GateLivenessGuard.capReached(updatedFailed)) {
                                 Log.e(
                                     TAG,
@@ -750,13 +754,15 @@ class AlarmForegroundService : Service() {
             return
         }
         if (GateLivenessGuard.capReached(p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0))) return
-        val succeeded = performGateRelaunch(ringId, reason = reason)
-        val fsiSuppressed = GateLivenessGuard.isFsiRelaunchSuppressed(
-            canUseFsi = canUseFullScreenIntentCompat(),
-            latchedRevokedRingId = latchedFsiRevokedRingId(),
-            ringId = ringId,
-        )
-        if (!succeeded && (fsiSuppressed || GateLivenessGuard.capReached(p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0)))) {
+        val outcome = performGateRelaunch(ringId, reason = reason)
+        if (GateLivenessGuard.shouldTeardownAfterRelaunch(
+                outcome = outcome,
+                canUseFsi = canUseFullScreenIntentCompat(),
+                latchedRevokedRingId = latchedFsiRevokedRingId(),
+                ringId = ringId,
+                failedAttempts = p.getInt(KEY_RELAUNCH_FAILED_COUNT, 0),
+            )
+        ) {
             cancelLivenessWatchdog()
         }
     }
@@ -767,10 +773,12 @@ class AlarmForegroundService : Service() {
      * liveness tick:
      *  - Confirmed resume -> resets failure count to 0 and returns `true`.
      *  - Unchanged heartbeat -> increments failure count (unless `!canUseFsi`, which is recorded
-     *    directly to [MissedAlarmLog] and latched per ring rather than spamming notifications or
-     *    counting inert attempts) and returns `false`.
+     *    directly to [MissedAlarmLog] and latched once per ring rather than spamming notifications
+     *    or counting inert attempts) and returns `false`.
+     *  - Coalesced (`relaunchMutex` already held) -> returns `null` so callers skip accounting
+     *    and teardown.
      */
-    private suspend fun performGateRelaunch(ringId: String, reason: String): Boolean {
+    private suspend fun performGateRelaunch(ringId: String, reason: String): Boolean? {
         return GateLivenessGuard.tryRunCoalesced(
             mutex = relaunchMutex,
             onCoalesced = {
@@ -838,7 +846,7 @@ class AlarmForegroundService : Service() {
             }
 
             succeeded
-        } ?: false
+        }
     }
 
     /** Re-posts the full-screen-intent notification — the sanctioned background path on API 29+. */

@@ -11,6 +11,7 @@ import com.morro.alarm.GateLivenessGuard.nextFailureCount
 import com.morro.alarm.GateLivenessGuard.relaunchNeeded
 import com.morro.alarm.GateLivenessGuard.resolveRingStartedAt
 import com.morro.alarm.GateLivenessGuard.shouldResetFailureCount
+import com.morro.alarm.GateLivenessGuard.shouldTeardownAfterRelaunch
 import com.morro.alarm.GateLivenessGuard.shouldTeardownOnRefusal
 import com.morro.alarm.GateLivenessGuard.shouldTeardownOnStopIntent
 import com.morro.alarm.GateLivenessGuard.tryRunCoalesced
@@ -470,8 +471,120 @@ class GateLivenessGuardTest {
         )
     }
 
+    @Test
+    fun `FsiRevokedLatchStore records and commits at most once across ten triggers for same ringId`() {
+        val prefs = InMemoryPrefs()
+        val latch = FsiRevokedLatchStore(prefs)
+        val recordedRings = mutableListOf<String>()
+
+        repeat(10) {
+            val latched = latch.latchIfFirst("ring-A") {
+                recordedRings.add("ring-A")
+            }
+            if (it == 0) {
+                assertTrue("First latch for ring-A must return true", latched)
+            } else {
+                assertFalse("Subsequent latches for ring-A must early-return false", latched)
+            }
+        }
+
+        assertEquals(listOf("ring-A"), recordedRings)
+        assertEquals("ring-A", latch.latchedRingId())
+        assertEquals("Only one commit must occur across ten triggers", 1, prefs.commitCount)
+
+        // A new ring latches once and records once without being blocked by ring-A's latch.
+        assertTrue(latch.latchIfFirst("ring-B") { recordedRings.add("ring-B") })
+        assertFalse(latch.latchIfFirst("ring-B") { recordedRings.add("ring-B") })
+        assertEquals(listOf("ring-A", "ring-B"), recordedRings)
+        assertEquals(2, prefs.commitCount)
+    }
+
+    @Test
+    fun `generic teardown preserves RingStartStore and FsiRevokedLatchStore across same-ring redelivery`() {
+        val prefs = InMemoryPrefs()
+        val startStore = RingStartStore(prefs)
+        val latchStore = FsiRevokedLatchStore(prefs)
+
+        val initialStart = startStore.captureOrRestore(ringId = "ring-same", nowElapsedMs = 25_000L)
+        assertEquals(25_000L, initialStart)
+        assertTrue(latchStore.latchIfFirst("ring-same"))
+
+        // Generic teardown (cancelFloorWatchdog) does NOT clear RingStartStore or FsiRevokedLatchStore.
+        // Simulating redelivery for the exact same ringId 30s later:
+        val redeliveredStart = RingStartStore(prefs).captureOrRestore(ringId = "ring-same", nowElapsedMs = 55_000L)
+        assertEquals(
+            "Redelivery after generic teardown must preserve original ringStartedAt",
+            25_000L,
+            redeliveredStart,
+        )
+        assertEquals("ring-same", FsiRevokedLatchStore(prefs).latchedRingId())
+
+        // Explicit retirement clears both stores cleanly.
+        startStore.clear()
+        latchStore.clear()
+        assertEquals(null, latchStore.latchedRingId())
+        assertEquals(70_000L, RingStartStore(prefs).captureOrRestore(ringId = "ring-same", nowElapsedMs = 70_000L))
+    }
+
+    @Test
+    fun `coalesced relaunch returns null and skips counter write and liveness teardown even at cap`() = runBlocking {
+        val prefs = InMemoryPrefs()
+        val counterKey = "relaunch_failed_count"
+        // Simulate in-flight attempt having just hit MAX_RELAUNCH_ATTEMPTS while a concurrent event lands.
+        prefs.edit().putInt(counterKey, MAX_RELAUNCH_ATTEMPTS).commit()
+
+        val mutex = Mutex()
+        assertTrue(mutex.tryLock())
+        var cancelLivenessCalled = false
+        try {
+            val outcome = tryRunCoalesced(mutex = mutex) {
+                prefs.edit().putInt(counterKey, MAX_RELAUNCH_ATTEMPTS + 1).commit()
+                false
+            }
+            assertNull("Coalesced invocation must return null rather than false", outcome)
+            assertEquals(MAX_RELAUNCH_ATTEMPTS, prefs.getInt(counterKey, -1))
+
+            if (shouldTeardownAfterRelaunch(
+                    outcome = outcome,
+                    canUseFsi = true,
+                    latchedRevokedRingId = null,
+                    ringId = "ring-1",
+                    failedAttempts = prefs.getInt(counterKey, 0),
+                )
+            ) {
+                cancelLivenessCalled = true
+            }
+            assertFalse("Coalesced call (null) must never trigger cancelLivenessWatchdog", cancelLivenessCalled)
+        } finally {
+            mutex.unlock()
+        }
+
+        // By contrast, a non-null false at cap DOES trigger teardown.
+        assertTrue(
+            shouldTeardownAfterRelaunch(
+                outcome = false,
+                canUseFsi = true,
+                latchedRevokedRingId = null,
+                ringId = "ring-1",
+                failedAttempts = MAX_RELAUNCH_ATTEMPTS,
+            )
+        )
+        // Verified recovery (true) never triggers teardown even at cap.
+        assertFalse(
+            shouldTeardownAfterRelaunch(
+                outcome = true,
+                canUseFsi = true,
+                latchedRevokedRingId = null,
+                ringId = "ring-1",
+                failedAttempts = MAX_RELAUNCH_ATTEMPTS,
+            )
+        )
+    }
+
     private class InMemoryPrefs : SharedPreferences {
         private val data = mutableMapOf<String, Any?>()
+        var commitCount = 0
+            private set
         override fun getAll(): MutableMap<String, *> = data
         override fun getString(k: String?, d: String?): String? = data[k] as? String ?: d
         override fun getStringSet(k: String?, d: MutableSet<String>?): MutableSet<String>? = d
@@ -491,7 +604,11 @@ class GateLivenessGuardTest {
             override fun putBoolean(k: String?, v: Boolean) = apply { if (k != null) pending[k] = v }
             override fun remove(k: String?) = apply { if (k != null) removed.add(k) }
             override fun clear() = apply { data.clear(); pending.clear() }
-            override fun commit(): Boolean { apply(); return true }
+            override fun commit(): Boolean {
+                commitCount++
+                apply()
+                return true
+            }
             override fun apply() {
                 removed.forEach { data.remove(it) }
                 data.putAll(pending)

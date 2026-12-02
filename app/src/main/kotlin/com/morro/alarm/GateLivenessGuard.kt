@@ -226,6 +226,54 @@ object GateLivenessGuard {
             mutex.unlock()
         }
     }
+
+    /**
+     * Returns `true` only when a relaunch attempt completed with a non-null verified failure
+     * (`outcome == false`) AND either FSI permission is revoked/latched or [failedAttempts]
+     * reached [MAX_RELAUNCH_ATTEMPTS]. A coalesced call (`outcome == null`) or verified recovery
+     * (`outcome == true`) never tears down defense.
+     */
+    fun shouldTeardownAfterRelaunch(
+        outcome: Boolean?,
+        canUseFsi: Boolean,
+        latchedRevokedRingId: String?,
+        ringId: String,
+        failedAttempts: Int,
+    ): Boolean {
+        if (outcome != false) return false
+        return isFsiRelaunchSuppressed(canUseFsi, latchedRevokedRingId, ringId) ||
+            capReached(failedAttempts)
+    }
+}
+
+/**
+ * Idempotent per-ring latch for revoked full-screen-intent state.
+ * Guarantees at most one `MissedAlarmLog` record and one `commit()` per `ringId` across bursts
+ * of liveness ticks and screen-on/off/unlock broadcasts.
+ */
+internal class FsiRevokedLatchStore(private val prefs: SharedPreferences) {
+    companion object {
+        const val KEY_FSI_REVOKED_LATCH_RING_ID = "fsi_revoked_latch_ring_id"
+    }
+
+    fun latchedRingId(): String? =
+        prefs.getString(KEY_FSI_REVOKED_LATCH_RING_ID, null)?.takeIf { it.isNotBlank() }
+
+    /**
+     * Records and latches [ringId] synchronously if not already latched for [ringId].
+     * Returns `true` on the first latch for [ringId], or `false` (with zero writes/callbacks) on
+     * subsequent calls for the same [ringId].
+     */
+    fun latchIfFirst(ringId: String, onFirstLatch: () -> Unit = {}): Boolean {
+        if (latchedRingId() == ringId) return false
+        onFirstLatch()
+        prefs.edit().putString(KEY_FSI_REVOKED_LATCH_RING_ID, ringId).commit()
+        return true
+    }
+
+    fun clear() {
+        prefs.edit().remove(KEY_FSI_REVOKED_LATCH_RING_ID).commit()
+    }
 }
 
 /**
