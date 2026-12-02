@@ -3,15 +3,23 @@ package com.morro.alarm
 import android.content.SharedPreferences
 import com.morro.alarm.GateLivenessGuard.LIVENESS_THRESHOLD_MS
 import com.morro.alarm.GateLivenessGuard.MAX_RELAUNCH_ATTEMPTS
+import com.morro.alarm.GateLivenessGuard.WatchdogAction
 import com.morro.alarm.GateLivenessGuard.capReached
 import com.morro.alarm.GateLivenessGuard.didRelaunchSucceed
+import com.morro.alarm.GateLivenessGuard.isFsiRelaunchSuppressed
 import com.morro.alarm.GateLivenessGuard.nextFailureCount
 import com.morro.alarm.GateLivenessGuard.relaunchNeeded
 import com.morro.alarm.GateLivenessGuard.resolveRingStartedAt
 import com.morro.alarm.GateLivenessGuard.shouldResetFailureCount
 import com.morro.alarm.GateLivenessGuard.shouldTeardownOnRefusal
+import com.morro.alarm.GateLivenessGuard.shouldTeardownOnStopIntent
+import com.morro.alarm.GateLivenessGuard.tryRunCoalesced
+import com.morro.alarm.GateLivenessGuard.watchdogAction
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -336,6 +344,130 @@ class GateLivenessGuardTest {
         )
         val newRingStart = store2.captureOrRestore(ringId = "ring-2", nowElapsedMs = 80_000L)
         assertEquals(80_000L, newRingStart)
+    }
+
+    @Test
+    fun `watchdogAction returns NOOP START or RESTART by bound ringId and active state`() {
+        assertEquals(
+            WatchdogAction.START,
+            watchdogAction(boundRingId = null, incomingRingId = "ring-A", jobActive = false),
+        )
+        assertEquals(
+            WatchdogAction.START,
+            watchdogAction(boundRingId = "ring-A", incomingRingId = "ring-A", jobActive = false),
+        )
+        assertEquals(
+            WatchdogAction.NOOP,
+            watchdogAction(boundRingId = "ring-A", incomingRingId = "ring-A", jobActive = true),
+        )
+        assertEquals(
+            WatchdogAction.RESTART,
+            watchdogAction(boundRingId = "ring-A", incomingRingId = "ring-B", jobActive = true),
+        )
+        assertEquals(
+            WatchdogAction.RESTART,
+            watchdogAction(boundRingId = null, incomingRingId = "ring-B", jobActive = true),
+        )
+    }
+
+    @Test
+    fun `coalesced relaunch skips without mutating failure counter when mutex is held`() = runBlocking {
+        val prefs = InMemoryPrefs()
+        val counterKey = "relaunch_failed_count"
+        prefs.edit().putInt(counterKey, 2).commit()
+
+        val mutex = Mutex()
+        assertTrue(mutex.tryLock())
+        var coalescedCalled = false
+        var blockExecuted = false
+        try {
+            val result = tryRunCoalesced(
+                mutex = mutex,
+                onCoalesced = { coalescedCalled = true },
+            ) {
+                blockExecuted = true
+                prefs.edit().putInt(counterKey, 3).commit()
+                false
+            }
+            assertNull("Coalesced invocation must return null when mutex is held", result)
+            assertTrue(coalescedCalled)
+            assertFalse(blockExecuted)
+            assertEquals(
+                "Coalesced relaunch must leave persisted failure counter untouched",
+                2,
+                prefs.getInt(counterKey, -1),
+            )
+        } finally {
+            mutex.unlock()
+        }
+
+        // Once unlocked, a subsequent relaunch acquires and updates normally.
+        val uncontended = tryRunCoalesced(mutex = mutex) {
+            prefs.edit().putInt(counterKey, 3).commit()
+            false
+        }
+        assertEquals(false, uncontended)
+        assertEquals(3, prefs.getInt(counterKey, -1))
+    }
+
+    @Test
+    fun `shouldTeardownOnStopIntent rejects stop for ring A when ring B is active`() {
+        assertFalse(
+            shouldTeardownOnStopIntent(
+                stopRingId = "ring-A",
+                currentActiveRingId = "ring-B",
+            )
+        )
+        assertFalse(
+            shouldTeardownOnStopIntent(
+                stopRingId = null,
+                currentActiveRingId = "ring-B",
+            )
+        )
+        assertTrue(
+            shouldTeardownOnStopIntent(
+                stopRingId = "ring-B",
+                currentActiveRingId = "ring-B",
+            )
+        )
+        assertTrue(
+            shouldTeardownOnStopIntent(
+                stopRingId = "ring-A",
+                currentActiveRingId = null,
+            )
+        )
+    }
+
+    @Test
+    fun `isFsiRelaunchSuppressed suppresses when FSI revoked or latched for active ring`() {
+        assertTrue(
+            isFsiRelaunchSuppressed(
+                canUseFsi = false,
+                latchedRevokedRingId = null,
+                ringId = "ring-A",
+            )
+        )
+        assertTrue(
+            isFsiRelaunchSuppressed(
+                canUseFsi = true,
+                latchedRevokedRingId = "ring-A",
+                ringId = "ring-A",
+            )
+        )
+        assertFalse(
+            isFsiRelaunchSuppressed(
+                canUseFsi = true,
+                latchedRevokedRingId = "ring-A",
+                ringId = "ring-B",
+            )
+        )
+        assertFalse(
+            isFsiRelaunchSuppressed(
+                canUseFsi = true,
+                latchedRevokedRingId = null,
+                ringId = "ring-B",
+            )
+        )
     }
 
     private class InMemoryPrefs : SharedPreferences {

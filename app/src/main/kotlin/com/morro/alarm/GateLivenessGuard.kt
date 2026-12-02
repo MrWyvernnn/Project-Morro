@@ -1,6 +1,7 @@
 package com.morro.alarm
 
 import android.content.SharedPreferences
+import kotlinx.coroutines.sync.Mutex
 
 /**
  * Pure decision helpers and ring-scoped start-time persistence for the gate liveness invariant.
@@ -160,6 +161,70 @@ object GateLivenessGuard {
             return false
         }
         return true
+    }
+
+    enum class WatchdogAction { NOOP, START, RESTART }
+
+    /**
+     * Decides how a ring-scoped watchdog, route callback, or broadcast receiver should handle
+     * an incoming [incomingRingId] given its currently bound [boundRingId] and active state.
+     */
+    fun watchdogAction(
+        boundRingId: String?,
+        incomingRingId: String,
+        jobActive: Boolean,
+    ): WatchdogAction {
+        if (!jobActive) return WatchdogAction.START
+        return if (boundRingId == incomingRingId) WatchdogAction.NOOP else WatchdogAction.RESTART
+    }
+
+    /**
+     * Decides whether an incoming `ACTION_STOP_FLOOR_WATCHDOG` intent for [stopRingId] may tear
+     * down the service's active watchdogs. If an active ring is running in-process and the stop
+     * intent names a different ring (or omits a ring id while another ring is active), ignore it
+     * so a stale teardown cannot kill a newer ring.
+     */
+    fun shouldTeardownOnStopIntent(
+        stopRingId: String?,
+        currentActiveRingId: String?,
+    ): Boolean {
+        if (currentActiveRingId.isNullOrBlank()) return true
+        return stopRingId == currentActiveRingId
+    }
+
+    /**
+     * Returns true when repeated gate relaunch attempts (e.g., from screen on/off broadcasts)
+     * must be suppressed because full-screen-intent permission is revoked or already latched
+     * for [ringId].
+     */
+    fun isFsiRelaunchSuppressed(
+        canUseFsi: Boolean,
+        latchedRevokedRingId: String?,
+        ringId: String,
+    ): Boolean {
+        if (!canUseFsi) return true
+        return !latchedRevokedRingId.isNullOrBlank() && latchedRevokedRingId == ringId
+    }
+
+    /**
+     * Executes [block] only if [mutex] is immediately available (`tryLock()`). When another
+     * relaunch is already in flight, invokes [onCoalesced] and returns `null` without queuing or
+     * mutating failure accounting.
+     */
+    suspend fun tryRunCoalesced(
+        mutex: Mutex,
+        onCoalesced: () -> Unit = {},
+        block: suspend () -> Boolean,
+    ): Boolean? {
+        if (!mutex.tryLock()) {
+            onCoalesced()
+            return null
+        }
+        return try {
+            block()
+        } finally {
+            mutex.unlock()
+        }
     }
 }
 
