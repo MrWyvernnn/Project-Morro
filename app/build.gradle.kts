@@ -17,13 +17,13 @@ android {
     }
 
     signingConfigs {
-    create("release") {
-        storeFile = file("morro-release-key-v2.jks")
-        storePassword = System.getenv("MORRO_STORE_PASSWORD") ?: "MohdArhaanWyvern@009MohdArhaanWyvern@0090"
-        keyAlias = "morro-v2"
-        keyPassword = System.getenv("MORRO_KEY_PASSWORD") ?: "MohdArhaanWyvern@009MohdArhaanWyvern@0090"
-    }
-}
+        create("release") {
+            storeFile = file("morro-release-key-v3.jks")
+            keyAlias = "morro-v3"
+            (project.findProperty("MORRO_STORE_PASSWORD") as String?
+                ?: System.getenv("MORRO_STORE_PASSWORD"))?.let { storePassword = it }
+            (project.findProperty("MORRO_KEY_PASSWORD") as String?
+                ?: System.getenv("MORRO_KEY_PASSWORD"))?.let { keyPassword = it }
         }
     }
 
