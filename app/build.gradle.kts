@@ -13,15 +13,17 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0-beta"
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file(project.findProperty("MORRO_KEYSTORE_FILE") as? String ?: "morro-release-key.jks")
-            storePassword = project.findProperty("MORRO_STORE_PASSWORD") as? String ?: ""
-            keyAlias = project.findProperty("MORRO_KEY_ALIAS") as? String ?: "morro"
-            keyPassword = project.findProperty("MORRO_KEY_PASSWORD") as? String ?: ""
+    create("release") {
+        storeFile = file("morro-release-key-v2.jks")
+        storePassword = System.getenv("MORRO_STORE_PASSWORD") ?: "MohdArhaanWyvern@009MohdArhaanWyvern@0090"
+        keyAlias = "morro-v2"
+        keyPassword = System.getenv("MORRO_KEY_PASSWORD") ?: "MohdArhaanWyvern@009MohdArhaanWyvern@0090"
+    }
+}
         }
     }
 
