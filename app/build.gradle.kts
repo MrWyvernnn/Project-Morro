@@ -16,13 +16,24 @@ android {
         versionName = "1.0"
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = file(project.findProperty("MORRO_KEYSTORE_FILE") as? String ?: "morro-release-key.jks")
+            storePassword = project.findProperty("MORRO_STORE_PASSWORD") as? String ?: ""
+            keyAlias = project.findProperty("MORRO_KEY_ALIAS") as? String ?: "morro"
+            keyPassword = project.findProperty("MORRO_KEY_PASSWORD") as? String ?: ""
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

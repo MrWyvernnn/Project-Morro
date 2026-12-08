@@ -12,15 +12,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import com.morro.alarm.ui.motion.rememberReducedMotion
 import com.morro.alarm.ui.theme.MorroColors
 import com.morro.alarm.ui.theme.MorroSpring
+import com.morro.alarm.ui.theme.lerpColor
 import com.morro.alarm.ui.theme.morroColors
 import com.morro.alarm.ui.theme.morroShapes
 import com.morro.alarm.ui.theme.rememberMorroSpring
-import com.morro.alarm.ui.theme.springToAlpha
-import com.morro.alarm.ui.theme.springToColor
 
 /**
  * MorroCard — the standard panel: a flat surface, a hairline, and nothing else.
@@ -38,28 +37,33 @@ fun MorroCard(
 ) {
     val colors = morroColors()
     val shapes = morroShapes()
-    val density = LocalDensity.current.density
+    val reduced = rememberReducedMotion()
     val cardRadiusDp = 16f
 
     val spring = rememberMorroSpring(
         initialValue = if (isFocused || isPressed) 1f else 0f
     )
 
-    LaunchedEffect(isFocused, isPressed) {
-        spring.animateTo(
-            targetValue = if (isFocused || isPressed) 1f else 0f,
-            animationSpec = if (isPressed) MorroSpring.FloatSpringPress else MorroSpring.FloatSpringDefault
-        )
+    LaunchedEffect(isFocused, isPressed, reduced) {
+        val target = if (isFocused || isPressed) 1f else 0f
+        if (reduced) {
+            spring.snapTo(target)
+        } else {
+            spring.animateTo(
+                targetValue = target,
+                animationSpec = if (isPressed) MorroSpring.FloatSpringPress else MorroSpring.FloatSpringDefault
+            )
+        }
     }
-
-    val borderColor = springToColor(spring, colors.borderSubtle, colors.borderActive)
-    val ringAlpha = springToAlpha(spring, 0f, if (isFocused) 0.5f else 0f)
 
     Box(
         modifier = modifier
             .clip(shapes.Card)
             .background(colors.surfaceCard)
             .drawBehind {
+                val p = spring.value.coerceIn(0f, 1f)
+                val borderColor = lerpColor(colors.borderSubtle, colors.borderActive, p)
+                val ringAlpha = if (isFocused) 0.5f * p else 0f
                 val radius = cardRadiusDp * density
                 drawRoundRect(
                     color = borderColor,

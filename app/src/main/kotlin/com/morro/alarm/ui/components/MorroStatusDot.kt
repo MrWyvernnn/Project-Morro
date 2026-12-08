@@ -2,18 +2,16 @@ package com.morro.alarm.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -45,9 +43,9 @@ fun MorroStatusDot(
         wasArmed = armed
     }
 
-    val dotColor by animateColorAsState(
+    val dotColorState = animateColorAsState(
         targetValue = if (armed) MorroColors.Honey else MorroColors.TextDisabled,
-        animationSpec = tween(durationMillis = 300),
+        animationSpec = if (reduced) snap() else tween(durationMillis = 300),
         label = "statusDotColor"
     )
 
@@ -55,22 +53,22 @@ fun MorroStatusDot(
         modifier = modifier
             .size(10.dp)
             .drawBehind {
-                if (pulse.value > 0f && pulse.value < 1f) {
-                    val radius = size.minDimension / 2f + size.minDimension * 1.4f * pulse.value
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val p = pulse.value
+                if (p > 0f && p < 1f) {
+                    val radius = size.minDimension / 2f + size.minDimension * 1.4f * p
                     drawCircle(
-                        color = MorroColors.Honey.copy(alpha = (1f - pulse.value) * 0.5f),
+                        color = MorroColors.Honey.copy(alpha = (1f - p) * 0.5f),
                         radius = radius,
-                        center = Offset(size.width / 2f, size.height / 2f),
+                        center = center,
                         style = Stroke(width = 1.5.dp.toPx())
                     )
                 }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .background(dotColor, CircleShape)
-        )
-    }
+                drawCircle(
+                    color = dotColorState.value,
+                    radius = 3.dp.toPx(),
+                    center = center
+                )
+            }
+    )
 }

@@ -44,10 +44,11 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -68,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -79,7 +81,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -110,7 +111,6 @@ import com.morro.alarm.ui.components.MorroSwitch
 import com.morro.alarm.ui.components.MorroPrivacyPolicySheet
 import com.morro.alarm.ui.onboarding.IntroStep
 import com.morro.alarm.ui.onboarding.OnboardingGate
-import com.morro.alarm.ui.onboarding.PaywallScreen
 import com.morro.alarm.ui.onboarding.PersonalizingScreen
 import com.morro.alarm.ui.onboarding.PersonalizationStorage
 import com.morro.alarm.ui.onboarding.PersonalizedQuestions
@@ -183,8 +183,9 @@ class MainActivity : ComponentActivity() {
                 var personalizeDone by rememberSaveable {
                     mutableStateOf(prefs.getBoolean("onboarding_personalize_done", false))
                 }
+                // PaywallScreen stays in the package for Slice 4, but is intentionally unrouted now.
                 var paywallDone by rememberSaveable {
-                    mutableStateOf(prefs.getBoolean("onboarding_paywall_done", false))
+                    mutableStateOf(true)
                 }
 
                 // The order lives in `nextIntroStep`, where it is a pure function the unit tests
@@ -212,7 +213,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
 
-                    // Answers are on disk already; this beat hands off to choosing a plan.
+                    // Answers are on disk already; hand straight off to Permissions while Paywall is unrouted.
                     IntroStep.Personalizing -> PersonalizingScreen(
                         onDone = {
                             prefs.edit().putBoolean("onboarding_personalize_done", true).apply()
@@ -220,12 +221,12 @@ class MainActivity : ComponentActivity() {
                         }
                     )
 
-                    IntroStep.Paywall -> PaywallScreen(
-                        onContinue = {
+                    IntroStep.Paywall -> {
+                        LaunchedEffect(Unit) {
                             prefs.edit().putBoolean("onboarding_paywall_done", true).apply()
                             paywallDone = true
                         }
-                    )
+                    }
 
                     IntroStep.Permissions -> {
                         // Launch from an effect, not from the composition body: a recomposition
@@ -354,15 +355,16 @@ fun MainAlarmScreen(context: Context) {
     val reducedMotion = rememberReducedMotion()
     val clockReveal = remember { Animatable(if (reducedMotion) 1f else 0f) }
     val dockReveal = remember { Animatable(if (reducedMotion) 1f else 0f) }
-    LaunchedEffect(Unit) {
-        if (!reducedMotion) {
-            clockReveal.animateTo(1f, MorroSpring.FloatSpringDefault)
-        }
-    }
-    LaunchedEffect(Unit) {
-        if (!reducedMotion) {
-            delay(140L)
-            dockReveal.animateTo(1f, MorroSpring.FloatSpringPlayful)
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            clockReveal.snapTo(1f)
+            dockReveal.snapTo(1f)
+        } else {
+            launch { clockReveal.animateTo(1f, MorroSpring.FloatSpringDefault) }
+            launch {
+                delay(140L)
+                dockReveal.animateTo(1f, MorroSpring.FloatSpringPlayful)
+            }
         }
     }
 
@@ -373,20 +375,15 @@ fun MainAlarmScreen(context: Context) {
     }
 
     val anySheetOpen = showAlarmBuilder || showSettings || showPrivacyPolicy || showCompanionSheet
-    val backdropScale by androidx.compose.animation.core.animateFloatAsState(
+    val backdropScaleState = animateFloatAsState(
         targetValue = if (anySheetOpen && !reducedMotion) 0.94f else 1f,
-        animationSpec = MorroSpring.FloatSpringDefault,
+        animationSpec = if (reducedMotion) snap() else MorroSpring.FloatSpringDefault,
         label = "backdropScale"
     )
-    val backdropAlpha by androidx.compose.animation.core.animateFloatAsState(
+    val backdropAlphaState = animateFloatAsState(
         targetValue = if (anySheetOpen) 0.65f else 1f,
-        animationSpec = tween(220, easing = MorroMotion.EnterEasing),
+        animationSpec = if (reducedMotion) snap() else tween(220, easing = MorroMotion.EnterEasing),
         label = "backdropAlpha"
-    )
-    val backdropBlur by animateDpAsState(
-        targetValue = if (anySheetOpen && !reducedMotion) 10.dp else 0.dp,
-        animationSpec = tween(220, easing = MorroMotion.EnterEasing),
-        label = "backdropBlur"
     )
     val scope = rememberCoroutineScope()
     val clockTapScale = remember { Animatable(1f) }
@@ -400,17 +397,11 @@ fun MainAlarmScreen(context: Context) {
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = backdropScale
-                    scaleY = backdropScale
-                    alpha = backdropAlpha
+                    val s = backdropScaleState.value
+                    scaleX = s
+                    scaleY = s
+                    alpha = backdropAlphaState.value
                 }
-                .then(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && backdropBlur > 0.5.dp) {
-                        Modifier.blur(backdropBlur)
-                    } else {
-                        Modifier
-                    }
-                )
         ) {
             MorroSky(intensity = 0.85f)
             MorroSkyScrim(alpha = 0.60f)
@@ -519,10 +510,12 @@ fun MainAlarmScreen(context: Context) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .graphicsLayer {
-                        alpha = clockReveal.value
-                        translationY = (1f - clockReveal.value) * 16f
-                        scaleX = clockTapScale.value
-                        scaleY = clockTapScale.value
+                        val r = clockReveal.value
+                        val tap = clockTapScale.value
+                        alpha = r
+                        translationY = (1f - r) * 16.dp.toPx()
+                        scaleX = tap
+                        scaleY = tap
                     }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -730,16 +723,22 @@ private fun AlarmDock(
     val dockInteraction = remember { MutableInteractionSource() }
 
     val reducedMotion = rememberReducedMotion()
-    val breathTransition = rememberInfiniteTransition(label = "dockTimeBreath")
-    val timeBreath by breathTransition.animateFloat(
-        initialValue = 0.998f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3_800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "timeBreathScale"
-    )
+    // Only run the subtle armed breath clock while armed and motion is enabled; read inside
+    // graphicsLayer so the dock never recomposes on idle ticks.
+    val timeBreathState: State<Float>? = if (hasActiveAlarm && !reducedMotion) {
+        val breathTransition = rememberInfiniteTransition(label = "dockTimeBreath")
+        breathTransition.animateFloat(
+            initialValue = 0.998f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3_800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "timeBreathScale"
+        )
+    } else {
+        null
+    }
 
     val dockTimeColor by animateColorAsState(
         targetValue = if (armed) colors.textPrimary else colors.textTertiary,
@@ -818,7 +817,6 @@ private fun AlarmDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val timeScale = if (hasActiveAlarm && !reducedMotion) timeBreath else 1f
                 Text(
                     text = dockTime,
                     fontSize = 46.sp,
@@ -832,8 +830,9 @@ private fun AlarmDock(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .graphicsLayer {
-                            scaleX = timeScale
-                            scaleY = timeScale
+                            val s = timeBreathState?.value ?: 1f
+                            scaleX = s
+                            scaleY = s
                             transformOrigin = TransformOrigin(0f, 0.5f)
                         }
                 )

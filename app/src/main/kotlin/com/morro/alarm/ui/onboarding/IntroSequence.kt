@@ -12,6 +12,9 @@ package com.morro.alarm.ui.onboarding
  * Google account already on the device, so asking someone to create one would add a credential to
  * store and an account-deletion obligation under Play policy, and buy nothing in return. A
  * `SignInScreen` still exists in this package — it is not routed, and it should stay that way.
+ *
+ * `PaywallScreen` also stays in this package for Slice 4 billing, and is likewise unrouted today
+ * so first-run goes straight from Personalizing to Permissions.
  */
 internal enum class IntroStep {
     Splash,
@@ -26,20 +29,20 @@ internal enum class IntroStep {
  * The next screen to show, given what the person has already finished.
  *
  * Each argument is "this step is done", so the first false flag wins. The order of the `when` is the
- * contract: Splash, then Questions, then Personalizing, then Paywall, then Permissions, then the
- * dashboard. A returning user has every flag true and lands on Dashboard immediately.
+ * contract: Splash, then Questions, then Personalizing, then Permissions, then the dashboard
+ * (Paywall stays unrouted for now). A returning user has every active flag true and lands on
+ * Dashboard immediately.
  */
 internal fun nextIntroStep(
     splashDone: Boolean,
     questionsDone: Boolean,
     personalizeDone: Boolean,
-    paywallDone: Boolean,
+    @Suppress("UNUSED_PARAMETER") paywallDone: Boolean,
     permissionsDone: Boolean,
 ): IntroStep = when {
     !splashDone -> IntroStep.Splash
     !questionsDone -> IntroStep.Questions
     !personalizeDone -> IntroStep.Personalizing
-    !paywallDone -> IntroStep.Paywall
     !permissionsDone -> IntroStep.Permissions
     else -> IntroStep.Dashboard
 }

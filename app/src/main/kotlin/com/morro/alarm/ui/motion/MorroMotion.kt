@@ -1,10 +1,19 @@
 package com.morro.alarm.ui.motion
 
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.ui.unit.IntSize
 import kotlin.math.abs
 
 /**
@@ -41,11 +50,49 @@ object MorroMotion {
     /** Critically damped: returns to rest without a single frame of overshoot. */
     val PressRelease: SpringSpec<Float> = spring(dampingRatio = 1f, stiffness = 900f)
 
+    /** Critically damped spring for interruptible segmented indicator & tab motion. */
+    val TabSlideSpring: SpringSpec<Float> = spring(dampingRatio = 1f, stiffness = 460f)
+
+    /** Critically damped size transform spring for container height changes without clipping. */
+    val LayoutSizeSpring: SpringSpec<IntSize> = spring(dampingRatio = 1f, stiffness = 322f)
+
     const val PressedScale = 0.97f
     const val RowPressedScale = 0.985f
 
     /** Exits run at 80% of the matching entrance. */
     fun exitMillis(enterMillis: Int): Int = (enterMillis * 0.8f).toInt()
+
+    /**
+     * Directional horizontal crossfade + subtle slide for tab/plan switches,
+     * collapsing to a zero-duration swap when [reducedMotion] is enabled.
+     */
+    fun directionalContentTransform(
+        reducedMotion: Boolean,
+        forward: Boolean,
+    ): ContentTransform {
+        if (reducedMotion) {
+            return ContentTransform(
+                targetContentEnter = fadeIn(snap()),
+                initialContentExit = fadeOut(snap()),
+                sizeTransform = SizeTransform(clip = false) { _, _ -> snap() }
+            )
+        }
+        val sign = if (forward) 1 else -1
+        val exitMs = exitMillis(EnterMillis)
+        return ContentTransform(
+            targetContentEnter = fadeIn(tween(EnterMillis, easing = EnterEasing)) +
+                slideInHorizontally(
+                    animationSpec = tween(MoveMillis, easing = EnterEasing),
+                    initialOffsetX = { fullWidth -> sign * (fullWidth / 12) }
+                ),
+            initialContentExit = fadeOut(tween(exitMs, easing = ExitEasing)) +
+                slideOutHorizontally(
+                    animationSpec = tween(exitMs, easing = ExitEasing),
+                    targetOffsetX = { fullWidth -> -sign * (fullWidth / 16) }
+                ),
+            sizeTransform = SizeTransform(clip = false) { _, _ -> LayoutSizeSpring }
+        )
+    }
 
     /** 30ms per row, capped so the last row never waits more than six steps. */
     fun staggerDelayMs(index: Int): Long =

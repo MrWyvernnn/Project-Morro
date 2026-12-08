@@ -87,6 +87,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -99,6 +101,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -178,7 +184,7 @@ fun AlarmBuilderSheet(
 
     val appear = remember { Animatable(0f) }
     val reduced = rememberReducedMotion()
-    LaunchedEffect(isVisible) {
+    LaunchedEffect(isVisible, reduced) {
         if (reduced) {
             appear.snapTo(if (isVisible) 1f else 0f)
         } else {
@@ -191,8 +197,12 @@ fun AlarmBuilderSheet(
             )
         }
     }
-    val progress = appear.value
-    if (!isVisible && progress == 0f) return
+    // Isolate visibility threshold in derivedStateOf so opening/closing reads appear.value only
+    // in Draw/GraphicsLayer instead of recomposing AlarmBuilderSheetContent on every frame.
+    val shouldRenderSheet by remember(isVisible) {
+        derivedStateOf { isVisible || appear.value > 0f }
+    }
+    if (!shouldRenderSheet) return
 
     var dragOffset by remember { mutableFloatStateOf(0f) }
     val scope = rememberCoroutineScope()
@@ -206,7 +216,9 @@ fun AlarmBuilderSheet(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.62f * progress))
+                .drawBehind {
+                    drawRect(Color.Black.copy(alpha = 0.62f * appear.value.coerceIn(0f, 1f)))
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -220,12 +232,13 @@ fun AlarmBuilderSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.92f)
                 .graphicsLayer {
-                    val s = 0.95f + 0.05f * progress
+                    val p = appear.value
+                    val s = 0.95f + 0.05f * p
                     scaleX = s
                     scaleY = s
-                    alpha = progress
+                    alpha = p
                     transformOrigin = TransformOrigin(0.5f, 1f)
-                    translationY = (1f - progress) * 40f * density + dragOffset
+                    translationY = (1f - p) * 40f * density + dragOffset
                 }
                 .clip(shapes.Sheet)
                 .background(colors.surface.copy(alpha = 0.90f))
@@ -1999,42 +2012,51 @@ private fun AnimatedWaveform(
     modifier: Modifier = Modifier
 ) {
     val colors = morroColors()
-    val phases = remember { List(12) { it * 0.15f } }
-    val infiniteTransition = rememberInfiniteTransition(label = "waveform")
-
-    val heights = phases.map { phase ->
-        infiniteTransition.animateFloat(
-            initialValue = 0.15f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 600, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-                initialStartOffset = StartOffset(offsetMillis = (phase * 1000).toInt())
-            ),
-            label = "bar$phase"
-        )
-    }
-
-    Row(
-        modifier = modifier
-            .height(52.dp)
-            .fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        heights.forEach { animState ->
-            val heightFraction by animState
-            Box(
-                modifier = Modifier
-                    .width(6.dp)
-                    .height((44 * heightFraction).dp)
-                    .background(
-                        color = if (isRecording) colors.honey else colors.borderSubtle,
-                        shape = RoundedCornerShape(3.dp)
-                    )
+    val reduced = rememberReducedMotion()
+    val barCount = 12
+    val barStates: List<State<Float>>? = if (isRecording && !reduced) {
+        val infiniteTransition = rememberInfiniteTransition(label = "waveform")
+        List(barCount) { idx ->
+            infiniteTransition.animateFloat(
+                initialValue = 0.15f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 600, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                    initialStartOffset = StartOffset(offsetMillis = idx * 150)
+                ),
+                label = "bar$idx"
             )
         }
+    } else {
+        null
     }
+
+    // Single draw-phase node instead of 12 per-frame recomposing & re-measuring Box children.
+    Box(
+        modifier = modifier
+            .height(52.dp)
+            .fillMaxWidth()
+            .drawBehind {
+                val barColor = if (isRecording) colors.honey else colors.borderSubtle
+                val barWidth = 6.dp.toPx()
+                val maxBarHeight = 44.dp.toPx()
+                val corner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                val step = size.width / barCount
+                for (i in 0 until barCount) {
+                    val fraction = barStates?.get(i)?.value ?: if (isRecording) 0.55f else 0.22f
+                    val barHeight = maxBarHeight * fraction
+                    val left = step * i + (step - barWidth) * 0.5f
+                    val top = (size.height - barHeight) * 0.5f
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(left, top),
+                        size = Size(barWidth, barHeight),
+                        cornerRadius = corner
+                    )
+                }
+            }
+    )
 }
 
 /** Formats duration until the next ring of [hour]:[minute] cleanly. */

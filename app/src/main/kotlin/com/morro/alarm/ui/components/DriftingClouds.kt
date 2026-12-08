@@ -8,7 +8,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -69,11 +70,15 @@ fun DriftingClouds(
 
     // With reduced motion on, nothing here needs to tick: the drift is skipped entirely instead of
     // running an infinite transition whose value is then ignored.
-    val t = if (reduced) 0.35f else rememberCloudDrift(durationMillis)
+    val drift: State<Float>? = if (reduced) null else rememberCloudDrift(durationMillis)
     val presence = intensity.coerceIn(0.4f, 1f)
+    // Pre-allocated Path buffer reused via rewind() so frame draws allocate zero Paths.
+    val cloudPath = remember { Path() }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        CloudLayers.forEachIndexed { index, cloud ->
+        val t = drift?.value ?: 0.35f
+        for (index in CloudLayers.indices) {
+            val cloud = CloudLayers[index]
             val w = size.width * cloud.widthFraction * presence
             val h = w * 0.58f
 
@@ -88,6 +93,7 @@ fun DriftingClouds(
             val rock = if (reduced) 0f else sin((t * 6.283f * 2f) + index) * 1.6f
             rotate(degrees = rock, pivot = Offset(x, y)) {
                 drawPuffyCloud(
+                    path = cloudPath,
                     center = Offset(x, y),
                     width = w,
                     height = h,
@@ -106,6 +112,7 @@ fun DriftingClouds(
  * cloud instead of a cluster of circles.
  */
 private fun DrawScope.drawPuffyCloud(
+    path: Path,
     center: Offset,
     width: Float,
     height: Float,
@@ -117,7 +124,8 @@ private fun DrawScope.drawPuffyCloud(
 
     fun px(fraction: Float): Float = left + width * if (flip) (1f - fraction) else fraction
 
-    val path = Path().apply {
+    path.rewind()
+    path.apply {
         moveTo(px(0.04f), baseY)
 
         // Left puff, rising off the base.
@@ -153,9 +161,9 @@ private fun DrawScope.drawPuffyCloud(
 }
 
 @Composable
-private fun rememberCloudDrift(durationMillis: Int): Float {
+private fun rememberCloudDrift(durationMillis: Int): State<Float> {
     val transition = rememberInfiniteTransition(label = "clouds")
-    val progress by transition.animateFloat(
+    return transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -163,5 +171,4 @@ private fun rememberCloudDrift(durationMillis: Int): Float {
         ),
         label = "cloudDrift"
     )
-    return progress
 }

@@ -7,6 +7,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 /**
@@ -20,7 +21,7 @@ fun Modifier.staggeredReveal(index: Int): Modifier {
     val reduced = rememberReducedMotion()
     val progress = remember { Animatable(if (reduced) 1f else 0f) }
 
-    LaunchedEffect(index) {
+    LaunchedEffect(index, reduced) {
         if (reduced) {
             progress.snapTo(1f)
         } else {
@@ -33,7 +34,8 @@ fun Modifier.staggeredReveal(index: Int): Modifier {
     }
 
     return this.graphicsLayer {
-        alpha = progress.value
-        translationY = (1f - progress.value) * 12f
+        val p = progress.value
+        alpha = p
+        translationY = (1f - p) * 6.dp.toPx()
     }
 }

@@ -2,7 +2,6 @@ package com.morro.alarm.ui.splash
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,14 +17,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
@@ -36,13 +35,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.morro.alarm.ui.components.MorroSky
 import com.morro.alarm.ui.components.MorroGhostMascot
+import com.morro.alarm.ui.components.MorroSky
 import com.morro.alarm.ui.motion.MorroMotion
 import com.morro.alarm.ui.motion.rememberReducedMotion
 import com.morro.alarm.ui.theme.MorroColors
 import com.morro.alarm.ui.theme.MorroSpring
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // Long enough for the greeting to be read and the mascot to be seen hovering. Still short enough
 // that it never feels like a loading screen, and a tap dismisses it immediately.
@@ -75,18 +75,19 @@ fun MorroGhostSplash(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (!reducedMotion) {
-            entrance.animateTo(1f, MorroSpring.FloatSpringPlayful)
-            delay(90L)
-            textReveal.animateTo(1f, tween(durationMillis = 380, easing = MorroMotion.EnterEasing))
-            signatureProgress.animateTo(1f, tween(durationMillis = 400, easing = MorroMotion.EnterEasing))
+    LaunchedEffect(reducedMotion) {
+        launch {
+            if (!reducedMotion) {
+                entrance.animateTo(1f, MorroSpring.FloatSpringPlayful)
+                delay(90L)
+                textReveal.animateTo(1f, tween(durationMillis = 380, easing = MorroMotion.EnterEasing))
+                signatureProgress.animateTo(1f, tween(durationMillis = 400, easing = MorroMotion.EnterEasing))
+            }
         }
-    }
-
-    LaunchedEffect(Unit) {
-        delay(if (reducedMotion) ReducedHoldMillis else SplashHoldMillis)
-        finish()
+        launch {
+            delay(if (reducedMotion) ReducedHoldMillis else SplashHoldMillis)
+            finish()
+        }
     }
 
     Box(
@@ -116,7 +117,7 @@ fun MorroGhostSplash(
                         alpha = p
                         scaleX = 0.92f + 0.08f * p
                         scaleY = 0.92f + 0.08f * p
-                        translationY = (1f - p) * 18f
+                        translationY = (1f - p) * 18.dp.toPx()
                     },
                 happy = true,
             )
@@ -125,9 +126,11 @@ fun MorroGhostSplash(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .alpha(textReveal.value.coerceIn(0f, 1f))
-                    .graphicsLayer { translationY = (1f - textReveal.value) * 10f },
+                modifier = Modifier.graphicsLayer {
+                    val p = textReveal.value.coerceIn(0f, 1f)
+                    alpha = p
+                    translationY = (1f - p) * 10.dp.toPx()
+                },
             ) {
                 Text(
                     text = "Morro",
@@ -141,28 +144,35 @@ fun MorroGhostSplash(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // The signature: hand-drawn in real time with progressive ink stroke
-                val pathMeasure = remember { PathMeasure() }
-                Canvas(modifier = Modifier.width(30.dp).height(6.dp)) {
-                    val fullPath = Path().apply {
-                        moveTo(1f, size.height * 0.55f)
-                        cubicTo(
-                            size.width * 0.32f, size.height * 0.20f,
-                            size.width * 0.66f, size.height * 0.85f,
-                            size.width - 1f, size.height * 0.42f
-                        )
-                    }
-                    val segmentPath = Path()
-                    pathMeasure.setPath(fullPath, false)
-                    val stopDist = pathMeasure.length * signatureProgress.value.coerceIn(0f, 1f)
-                    pathMeasure.getSegment(0f, stopDist, segmentPath, true)
-
-                    drawPath(
-                        path = segmentPath,
-                        color = MorroColors.Honey.copy(alpha = 0.75f),
-                        style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                }
+                // The signature: hand-drawn in real time with cached Path & PathMeasure (0 per-frame allocs)
+                Box(
+                    modifier = Modifier
+                        .width(30.dp)
+                        .height(6.dp)
+                        .drawWithCache {
+                            val fullPath = Path().apply {
+                                moveTo(1f, size.height * 0.55f)
+                                cubicTo(
+                                    size.width * 0.32f, size.height * 0.20f,
+                                    size.width * 0.66f, size.height * 0.85f,
+                                    size.width - 1f, size.height * 0.42f
+                                )
+                            }
+                            val pathMeasure = PathMeasure().apply { setPath(fullPath, false) }
+                            val segmentPath = Path()
+                            val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                            onDrawBehind {
+                                segmentPath.rewind()
+                                val stopDist = pathMeasure.length * signatureProgress.value.coerceIn(0f, 1f)
+                                pathMeasure.getSegment(0f, stopDist, segmentPath, true)
+                                drawPath(
+                                    path = segmentPath,
+                                    color = MorroColors.Honey.copy(alpha = 0.75f),
+                                    style = stroke
+                                )
+                            }
+                        }
+                )
 
                 Spacer(modifier = Modifier.height(14.dp))
 

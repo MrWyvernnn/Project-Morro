@@ -2,6 +2,7 @@ package com.morro.alarm.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
@@ -26,6 +28,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.morro.alarm.ui.motion.MorroMotion
+import com.morro.alarm.ui.motion.rememberReducedMotion
 import com.morro.alarm.ui.theme.MorroColors
 
 /**
@@ -46,22 +49,23 @@ fun MorroSwitch(
     enabled: Boolean = true,
 ) {
     val haptics = LocalHapticFeedback.current
+    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
 
-    val thumbStretch by animateFloatAsState(
-        targetValue = if (pressed && enabled) 1.12f else 1f,
-        animationSpec = tween(MorroMotion.PressMillis, easing = MorroMotion.EnterEasing),
+    val thumbStretchState = animateFloatAsState(
+        targetValue = if (pressed && enabled && !reducedMotion) 1.12f else 1f,
+        animationSpec = if (reducedMotion) snap() else tween(MorroMotion.PressMillis, easing = MorroMotion.EnterEasing),
         label = "switchStretch"
     )
-    val thumbProgress by animateFloatAsState(
+    val thumbProgressState = animateFloatAsState(
         targetValue = if (checked) 1f else 0f,
-        animationSpec = MorroMotion.PressRelease,
+        animationSpec = if (reducedMotion) snap() else MorroMotion.PressRelease,
         label = "switchPosition"
     )
-    val track by animateColorAsState(
+    val trackState = animateColorAsState(
         targetValue = if (checked) MorroColors.Honey else MorroColors.SurfaceHigh,
-        animationSpec = tween(140),
+        animationSpec = if (reducedMotion) snap() else tween(140),
         label = "switchTrack"
     )
 
@@ -89,13 +93,16 @@ fun MorroSwitch(
                 .width(52.dp)
                 .height(32.dp)
                 .clip(CircleShape)
-                .background(track)
+                .drawBehind { drawRect(trackState.value) }
         ) {
             Box(
                 modifier = Modifier
                     .padding(4.dp)
-                    .graphicsLayer { translationX = travel * thumbProgress }
-                    .size(width = (24f * thumbStretch).dp, height = 24.dp)
+                    .graphicsLayer {
+                        translationX = travel * thumbProgressState.value
+                        scaleX = thumbStretchState.value
+                    }
+                    .size(24.dp)
                     .clip(CircleShape)
                     .background(MorroColors.Canvas)
             )

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -86,7 +87,6 @@ fun MorroGhostMascot(
     val reduced = rememberReducedMotion()
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val transition = rememberInfiniteTransition(label = "ghostMascot")
     val paths = remember { GhostPaths() }
     val currentOnPoked by rememberUpdatedState(onPoked)
 
@@ -153,39 +153,34 @@ fun MorroGhostMascot(
         }
     }
 
-    val drift by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (happy) 2_600 else 3_600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ghostFloat"
-    )
-
-    val breath by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3_400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ghostBreath"
-    )
-
-    val phase = if (reduced) 0f else drift
-    val floatFraction = if (reduced) 0f else floatOffset(phase) + tapHopY.value
-    val angle = phase * 2f * PI.toFloat()
-
-    // Lively figure-8 horizontal sway & buoyant lean
-    val sway = if (reduced) 0f else sin(angle) * 5.2f + tapShimmy.value * 0.55f
-    val floatVelocity = -cos(angle) * 0.048f - 2f * cos(angle * 2f) * 0.012f
-    val tilt = if (reduced) 0f else sin(angle) * 3.8f + floatVelocity * 15f + tapShimmy.value
-
-    val baseStretch = if (reduced) 1f else 0.975f + 0.045f * breath
-    val currentStretch = (baseStretch * tapSquish.value).coerceIn(0.80f, 1.24f)
-    val blink = if (reduced) 1f else blinkAmount(phase)
-    val gaze = if (reduced) 0f else sin(angle) * 0.90f + sin(angle * 2f) * 0.20f
+    // Only allocate and run infinite transitions when reduced motion is off; reads happen strictly
+    // inside graphicsLayer / Canvas draw phase so hovering never recomposes the composable.
+    val driftState: State<Float>?
+    val breathState: State<Float>?
+    if (reduced) {
+        driftState = null
+        breathState = null
+    } else {
+        val transition = rememberInfiniteTransition(label = "ghostMascot")
+        driftState = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = if (happy) 2_600 else 3_600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "ghostFloat"
+        )
+        breathState = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3_400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "ghostBreath"
+        )
+    }
 
     val tapModifier = if (interactive) {
         Modifier.clickable(
@@ -203,12 +198,30 @@ fun MorroGhostMascot(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    translationX = sway
-                    rotationZ = tilt
-                    rotationY = tapSpin.value
+                    if (reduced) {
+                        translationX = 0f
+                        rotationZ = 0f
+                        rotationY = 0f
+                    } else {
+                        val phase = driftState?.value ?: 0f
+                        val angle = phase * 2f * PI.toFloat()
+                        val floatVelocity = -cos(angle) * 0.048f - 2f * cos(angle * 2f) * 0.012f
+                        val shimmy = tapShimmy.value
+                        translationX = sin(angle) * 5.2f + shimmy * 0.55f
+                        rotationZ = sin(angle) * 3.8f + floatVelocity * 15f + shimmy
+                        rotationY = tapSpin.value
+                    }
                     cameraDistance = 14f * density
                 }
         ) {
+            val phase = if (reduced) 0f else (driftState?.value ?: 0f)
+            val breath = if (reduced) 0.5f else (breathState?.value ?: 0.5f)
+            val angle = phase * 2f * PI.toFloat()
+            val floatFraction = if (reduced) 0f else floatOffset(phase) + tapHopY.value
+            val baseStretch = if (reduced) 1f else 0.975f + 0.045f * breath
+            val currentStretch = (baseStretch * tapSquish.value).coerceIn(0.80f, 1.24f)
+            val blink = if (reduced) 1f else blinkAmount(phase)
+            val gaze = if (reduced) 0f else sin(angle) * 0.90f + sin(angle * 2f) * 0.20f
             val centerX = size.width / 2f
 
             scale(
@@ -225,7 +238,7 @@ fun MorroGhostMascot(
                     blink = blink,
                     gaze = gaze,
                     gazeY = gazeBiasY,
-                    breathProgress = if (reduced) 0.5f else breath,
+                    breathProgress = breath,
                     tapReaction = tapReact.value,
                     happyEyesAmount = tapHappyEyes.value,
                     happy = happy,

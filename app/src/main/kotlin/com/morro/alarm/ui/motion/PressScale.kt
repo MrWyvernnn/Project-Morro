@@ -26,10 +26,13 @@ fun Modifier.pressScale(
     releaseSpec: SpringSpec<Float> = MorroMotion.PressRelease,
 ): Modifier {
     val pressed by interactionSource.collectIsPressedAsState()
+    val reducedMotion = rememberReducedMotion()
     val scale = remember { Animatable(1f) }
 
-    LaunchedEffect(pressed, enabled) {
-        if (pressed && enabled) {
+    LaunchedEffect(pressed, enabled, reducedMotion) {
+        if (reducedMotion) {
+            scale.snapTo(1f)
+        } else if (pressed && enabled) {
             scale.snapTo(pressedScale)
         } else {
             scale.animateTo(1f, releaseSpec)
