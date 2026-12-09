@@ -87,7 +87,7 @@ Play Billing only. Everything else in the app is offline and local.
 at first record), `USE_FULL_SCREEN_INTENT`, `WAKE_LOCK`, `RECEIVE_BOOT_COMPLETED`,
 `POST_NOTIFICATIONS`. If a denied permission breaks the loop, say so plainly. Never fail silently.
 
-## 5. Where things live
+## 5. Where things live 
 
 ```
 app/src/main/kotlin/com/morro/alarm/
